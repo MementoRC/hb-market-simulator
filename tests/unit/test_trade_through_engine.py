@@ -124,7 +124,7 @@ def test_placement_map_pruned_for_filled_and_cancelled():
     ex.process_trade(PAIR, D("48500"), D("1"), TradeType.SELL)  # fills `filled`
     assert ex.get_in_flight_order(filled).status == OrderStatus.FILLED
     ex.process_trade(PAIR, D("1"), D("1"), TradeType.BUY)  # triggers pruning, no fill
-    assert set(engine._placed_seq) == {resting}
+    assert set(engine._placed_seq) == {id(ex.get_in_flight_order(resting))}
 
 
 def test_fifo_within_same_price():
@@ -194,9 +194,71 @@ def test_market_order_unchanged():
 
 
 def test_maker_fee_charged_on_resting_fill():
-    ex, _ = _make(fee_model=FlatFeeModel())
+    ex, _ = _make(fee_model=FlatFeeModel(maker_rate=D("0.001"), taker_rate=D("0.01")))
     before = ex.get_balance("USDT")
     _buy(ex, "49000", "1", OrderType.LIMIT_MAKER)
     ex.process_trade(PAIR, D("48000"), D("1"), TradeType.SELL)
     paid = before - ex.get_balance("USDT")
-    assert paid > D("49000")
+    assert paid == D("49000") + D("49000") * D("0.001")  # maker rate, not taker
+
+
+def test_csv_loader_preserves_missing_aggressor_as_unknown(tmp_path):
+    from market_simulator.replay.data_loader import load_trades_csv
+
+    p = tmp_path / "t.csv"
+    p.write_text(
+        "timestamp,trading_pair,trade_id,price,amount,is_buyer_maker\n"
+        "1,BTC-USDT,a,1,1,true\n"
+        "2,BTC-USDT,b,1,1,false\n"
+        "3,BTC-USDT,c,1,1,\n"
+    )
+    assert [t["is_buyer_maker"] for t in load_trades_csv(p)] == [True, False, None]
+    p.write_text("timestamp,trading_pair,trade_id,price,amount\n1,BTC-USDT,a,1,1\n")
+    assert load_trades_csv(p)[0]["is_buyer_maker"] is None
+
+
+def test_shared_engine_across_exchanges_keeps_both_filling():
+    engine = TradeThroughFillEngine()
+
+    def mk(name: str) -> SimulatedExchange:
+        e = SimulatedExchange(
+            config=SimulatedExchangeConfig(
+                name=name,
+                trading_pairs=[PAIR],
+                initial_balances={"USDT": D("1000000"), "BTC": D("100")},
+            ),
+            matching_engine=engine,
+            fee_model=ZeroFeeModel(),
+        )
+        e.get_order_book(PAIR).apply_snapshot(
+            bids=[(D("50000"), D("5"))], asks=[(D("50100"), D("5"))]
+        )
+        e.ready = True
+        return e
+
+    a, b = mk("a"), mk("b")
+    oa = _buy(a, "49000", "1")
+    ob = _buy(b, "49000", "1")
+    a.process_trade(PAIR, D("48000"), D("10"), TradeType.SELL)  # must not drop b's entry
+    b.process_trade(PAIR, D("48000"), D("10"), TradeType.SELL)
+    assert a.get_in_flight_order(oa).status == OrderStatus.FILLED
+    assert b.get_in_flight_order(ob).status == OrderStatus.FILLED
+
+
+def test_replay_fill_uses_event_timestamp_and_keeps_book_depth():
+    ex, _ = _make()
+    b = _buy(ex, "49000", "1")
+    book = ex.get_order_book(PAIR)
+    bid_depth = book.get_depth(TradeType.BUY, levels=10)
+    ev = ReplayEvent(
+        42.0,
+        ReplayEventType.TRADE,
+        PAIR,
+        {"price": "48000", "amount": "5", "is_buyer_maker": True},
+    )
+    apply_replay_event(ev, {PAIR: book}, on_trade=ex.process_trade)
+    order = ex.get_in_flight_order(b)
+    assert order.status == OrderStatus.FILLED
+    assert order.last_update_timestamp == 42.0
+    # The fill itself must not consume book depth a second time.
+    assert book.get_depth(TradeType.BUY, levels=10) == bid_depth

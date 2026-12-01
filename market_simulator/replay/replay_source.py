@@ -152,13 +152,14 @@ class ReplayDataSource:
 def apply_replay_event(
     event: ReplayEvent,
     order_books: dict[str, SimulatedOrderBook],
-    on_trade: Callable[[str, Decimal, Decimal, TradeType | None], None] | None = None,
+    on_trade: Callable[[str, Decimal, Decimal, TradeType | None, float], None] | None = None,
 ) -> None:
     """Apply a replay event to the appropriate order book.
 
     This is the standard event handler used by the simulation loop. For TRADE
-    events, ``on_trade(pair, price, amount, aggressor_side)`` is invoked after
-    the book is updated (pass ``exchange.process_trade`` for trade-through fills).
+    events, ``on_trade(pair, price, amount, aggressor_side, event_timestamp)`` is
+    invoked after the book is updated (pass ``exchange.process_trade`` for
+    trade-through fills). ``aggressor_side`` is None when the tape does not say.
     """
     pair = event.trading_pair
     book = order_books.get(pair)
@@ -184,4 +185,4 @@ def apply_replay_event(
         if on_trade is not None:
             # Missing aggressor info is reported as None (engine skips it).
             known = event.data.get("is_buyer_maker") is not None
-            on_trade(pair, price, amount, side if known else None)
+            on_trade(pair, price, amount, side if known else None, event.timestamp)

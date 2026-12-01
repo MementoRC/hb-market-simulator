@@ -182,7 +182,10 @@ class TradeThroughFillEngine(MatchingEngine):
 
     def __init__(self) -> None:
         self._seq = 0
-        self._placed_seq: dict[str, int] = {}
+        # Keyed by order object identity (client order IDs are exchange-local, so
+        # one engine shared across exchanges could collide). The order is kept in
+        # the value so its id() cannot be recycled while the entry lives.
+        self._placed_seq: dict[int, tuple[int, InFlightOrder]] = {}
         self.skipped_no_side = 0
         self._market_engine = LimitOrderEngine()
 
@@ -200,7 +203,7 @@ class TradeThroughFillEngine(MatchingEngine):
     def on_order_placed(self, order: InFlightOrder) -> None:
         if order.order_type in (OrderType.LIMIT, OrderType.LIMIT_MAKER):
             self._seq += 1
-            self._placed_seq[order.client_order_id] = self._seq
+            self._placed_seq[id(order)] = (self._seq, order)
 
     @override
     def match_trade(
@@ -213,8 +216,8 @@ class TradeThroughFillEngine(MatchingEngine):
     ) -> list[tuple[InFlightOrder, MatchResult]]:
         open_orders = list(orders)
         # Lazily drop bookkeeping for orders that are filled or cancelled.
-        open_ids = {o.client_order_id for o in open_orders}
-        for stale in [oid for oid in self._placed_seq if oid not in open_ids]:
+        # Pruning is per entry (order state), so other exchanges' orders survive.
+        for stale in [k for k, (_, o) in self._placed_seq.items() if not o.is_open]:
             del self._placed_seq[stale]
         if aggressor_side is None:
             self.skipped_no_side += 1
@@ -227,12 +230,12 @@ class TradeThroughFillEngine(MatchingEngine):
             for o in open_orders
             if o.trading_pair == trading_pair
             and o.trade_type == victim
-            and o.client_order_id in self._placed_seq
+            and id(o) in self._placed_seq
             and (o.price > price if victim == TradeType.BUY else o.price < price)
         ]
         # Best price for the aggressor first (highest bid / lowest ask), then FIFO.
         sign = -1 if victim == TradeType.BUY else 1
-        eligible.sort(key=lambda o: (sign * o.price, self._placed_seq[o.client_order_id]))
+        eligible.sort(key=lambda o: (sign * o.price, self._placed_seq[id(o)][0]))
 
         results: list[tuple[InFlightOrder, MatchResult]] = []
         left = amount
