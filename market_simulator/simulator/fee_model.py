@@ -28,9 +28,26 @@ class FeeModel(ABC):
         """Calculate the fee for a trade.
 
         ``is_maker`` lets a caller state that the fill was resting (True) or
-        crossing (False); None means "decide from the order type".
+        crossing (False); None means "decide from the order type"
+        (LIMIT_MAKER is maker, anything else taker). An explicit False always
+        yields the taker rate, even for LIMIT_MAKER.
         """
         ...
+
+    def fee_rate(self, order_type: OrderType, is_maker: bool | None = None) -> Decimal:
+        """Percentage rate a fill would be charged (used for fee estimates).
+
+        Default derives it from ``calculate_fee`` so custom models work
+        unchanged; built-in models override it with a direct lookup.
+        """
+        return self.calculate_fee(
+            "BASE-QUOTE", TradeType.BUY, order_type, Decimal(1), Decimal(1), is_maker
+        ).percent
+
+
+def resolve_is_maker(order_type: OrderType, is_maker: bool | None) -> bool:
+    """None -> default rule (LIMIT_MAKER is maker); True/False are explicit."""
+    return order_type == OrderType.LIMIT_MAKER if is_maker is None else is_maker
 
 
 class ZeroFeeModel(FeeModel):
@@ -47,6 +64,10 @@ class ZeroFeeModel(FeeModel):
         is_maker: bool | None = None,
     ) -> TradeFee:
         return TradeFee()
+
+    @override
+    def fee_rate(self, order_type: OrderType, is_maker: bool | None = None) -> Decimal:
+        return Decimal(0)
 
 
 class FlatFeeModel(FeeModel):
@@ -73,6 +94,10 @@ class FlatFeeModel(FeeModel):
         return self._taker_rate
 
     @override
+    def fee_rate(self, order_type: OrderType, is_maker: bool | None = None) -> Decimal:
+        return self._maker_rate if resolve_is_maker(order_type, is_maker) else self._taker_rate
+
+    @override
     def calculate_fee(
         self,
         trading_pair: str,
@@ -82,8 +107,7 @@ class FlatFeeModel(FeeModel):
         price: Decimal,
         is_maker: bool | None = None,
     ) -> TradeFee:
-        maker = order_type == OrderType.LIMIT_MAKER if is_maker is None else is_maker
-        rate = self._maker_rate if maker else self._taker_rate
+        rate = self.fee_rate(order_type, is_maker)
         quote_currency = trading_pair.split("-")[1]
         fee_amount = amount * price * rate
         return TradeFee(

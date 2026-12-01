@@ -216,3 +216,84 @@ class TestFlatFeeRegression:
         assert model.calculate_fee(*args, is_maker=False).percent == Decimal("0.002")
         market = ("BTC-USDT", TradeType.BUY, OrderType.MARKET, Decimal("1"), Decimal("100"))
         assert model.calculate_fee(*market).flat_fees == [("USDT", Decimal("0.2"))]
+
+
+_CALC_ARGS = ("BTC-USDT", TradeType.BUY)
+_AMT_PRICE = (Decimal("1"), Decimal("100"))
+
+
+class TestMakerOverride:
+    """None = default rule, True = maker, False = taker (all models)."""
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            FlatFeeModel(maker_rate=Decimal("0.001"), taker_rate=Decimal("0.002")),
+            TieredFeeModel(get_fee_schedule("kraken"), tier=2),
+        ],
+    )
+    def test_calculate_fee_and_fee_rate_agree(self, model):
+        for order_type in (OrderType.LIMIT_MAKER, OrderType.LIMIT, OrderType.MARKET):
+            for flag in (None, True, False):
+                fee = model.calculate_fee(*_CALC_ARGS, order_type, *_AMT_PRICE, is_maker=flag)
+                assert fee.percent == model.fee_rate(order_type, flag)
+                maker = order_type == OrderType.LIMIT_MAKER if flag is None else flag
+                expected = model.maker_rate if maker else model.taker_rate
+                assert fee.percent == expected
+
+    def test_false_overrides_limit_maker(self):
+        model = TieredFeeModel(get_fee_schedule("kraken"), tier=2)
+        assert model.fee_rate(OrderType.LIMIT_MAKER, False) == Decimal("0.0060")
+        assert model.fee_rate(OrderType.MARKET, True) == Decimal("0.0030")
+
+
+class TestConnectorGetFee:
+    def _core(self, fee_model):
+        from market_simulator.connector.core import SimulatedConnectorCore
+
+        return SimulatedConnectorCore(
+            config=SimulatedExchangeConfig(name="k", trading_pairs=["BTC-USDT"]),
+            fee_model=fee_model,
+        )
+
+    def _fee(self, core, order_type, is_maker=None):
+        return core.get_fee(
+            "BTC", "USDT", order_type, TradeType.BUY, Decimal("1"), Decimal("100"), is_maker
+        )
+
+    def test_tiered_estimate_matches_fill(self):
+        model = TieredFeeModel(get_fee_schedule("kraken"), tier=2)
+        core = self._core(model)
+        assert self._fee(core, OrderType.LIMIT_MAKER).percent == Decimal("0.0030")
+        assert self._fee(core, OrderType.MARKET).percent == Decimal("0.0060")
+        for order_type in (OrderType.LIMIT_MAKER, OrderType.MARKET):
+            for flag in (None, True, False):
+                charged = model.calculate_fee(
+                    *_CALC_ARGS, order_type, *_AMT_PRICE, is_maker=flag
+                ).percent
+                assert self._fee(core, order_type, flag).percent == charged
+
+    def test_false_override_gives_taker_for_limit_maker(self):
+        core = self._core(FlatFeeModel(Decimal("0.001"), Decimal("0.002")))
+        assert self._fee(core, OrderType.LIMIT_MAKER, False).percent == Decimal("0.002")
+        assert self._fee(core, OrderType.LIMIT_MAKER, None).percent == Decimal("0.001")
+        assert self._fee(core, OrderType.MARKET, True).percent == Decimal("0.001")
+
+    def test_zero_model(self):
+        from market_simulator.simulator.fee_model import ZeroFeeModel
+
+        assert self._fee(self._core(ZeroFeeModel()), OrderType.MARKET).percent == Decimal(0)
+
+    def test_custom_model_default_fee_rate(self):
+        from market_simulator.core.types import TradeFee
+        from market_simulator.simulator.fee_model import FeeModel
+
+        class Custom(FeeModel):
+            def calculate_fee(
+                self, trading_pair, trade_type, order_type, amount, price, is_maker=None
+            ):
+                return TradeFee(percent=Decimal("0.05") if is_maker else Decimal("0.07"))
+
+        core = self._core(Custom())
+        assert self._fee(core, OrderType.MARKET, True).percent == Decimal("0.05")
+        assert self._fee(core, OrderType.MARKET).percent == Decimal("0.07")

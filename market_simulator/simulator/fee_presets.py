@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import override
 
 from market_simulator.core.types import OrderType, TradeFee, TradeType
-from market_simulator.simulator.fee_model import FeeModel
+from market_simulator.simulator.fee_model import FeeModel, resolve_is_maker
 
 __all__ = [
     "FEE_SCHEDULES",
@@ -128,7 +128,12 @@ class TieredFeeModel(FeeModel):
     Tier is chosen by exactly one of ``tier`` (1-based, as on the venue's page)
     or ``thirty_day_volume_usd`` (fixed; no rolling tracking). With neither,
     tier 1 is used. ``discount`` is subtracted from both rates, floored at 0.
-    Maker applies to LIMIT_MAKER (or ``is_maker=True``); taker otherwise.
+    The discount is opt-in per model instance and is applied to every pair this
+    model prices: the venue's list of discount-eligible pairs is deliberately
+    not encoded, so callers must construct a discounted model only for pairs
+    that qualify (and an undiscounted one for the rest).
+    Maker applies to LIMIT_MAKER by default; ``is_maker=True`` forces maker and
+    ``is_maker=False`` forces taker (even for LIMIT_MAKER).
     Fee is charged in the quote currency (simulator convention, as FlatFeeModel).
     """
 
@@ -185,6 +190,10 @@ class TieredFeeModel(FeeModel):
         return self._taker_rate
 
     @override
+    def fee_rate(self, order_type: OrderType, is_maker: bool | None = None) -> Decimal:
+        return self._maker_rate if resolve_is_maker(order_type, is_maker) else self._taker_rate
+
+    @override
     def calculate_fee(
         self,
         trading_pair: str,
@@ -194,8 +203,7 @@ class TieredFeeModel(FeeModel):
         price: Decimal,
         is_maker: bool | None = None,
     ) -> TradeFee:
-        maker = order_type == OrderType.LIMIT_MAKER if is_maker is None else is_maker
-        rate = self._maker_rate if maker else self._taker_rate
+        rate = self.fee_rate(order_type, is_maker)
         quote_currency = trading_pair.split("-")[1]
         return TradeFee(percent=rate, flat_fees=[(quote_currency, amount * price * rate)])
 
@@ -208,7 +216,12 @@ def fee_model_for_venue(
     thirty_day_volume_usd: Decimal | None = None,
     discount: Decimal = _ZERO,
 ) -> TieredFeeModel:
-    """Build a ``TieredFeeModel`` from a built-in venue preset."""
+    """Build a ``TieredFeeModel`` from a built-in venue preset.
+
+    ``discount`` is opt-in and applies to every pair the returned model prices;
+    the venue's eligible-pair list is not encoded, so only pass a discount when
+    building a model for pairs that qualify.
+    """
     return TieredFeeModel(
         get_fee_schedule(venue, schedule),
         tier=tier,
