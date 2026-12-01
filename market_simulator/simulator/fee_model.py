@@ -23,8 +23,13 @@ class FeeModel(ABC):
         order_type: OrderType,
         amount: Decimal,
         price: Decimal,
+        is_maker: bool | None = None,
     ) -> TradeFee:
-        """Calculate the fee for a trade."""
+        """Calculate the fee for a trade.
+
+        ``is_maker`` lets a caller state that the fill was resting (True) or
+        crossing (False); None means "decide from the order type".
+        """
         ...
 
 
@@ -39,6 +44,7 @@ class ZeroFeeModel(FeeModel):
         order_type: OrderType,
         amount: Decimal,
         price: Decimal,
+        is_maker: bool | None = None,
     ) -> TradeFee:
         return TradeFee()
 
@@ -74,8 +80,10 @@ class FlatFeeModel(FeeModel):
         order_type: OrderType,
         amount: Decimal,
         price: Decimal,
+        is_maker: bool | None = None,
     ) -> TradeFee:
-        rate = self._maker_rate if order_type == OrderType.LIMIT_MAKER else self._taker_rate
+        maker = order_type == OrderType.LIMIT_MAKER if is_maker is None else is_maker
+        rate = self._maker_rate if maker else self._taker_rate
         quote_currency = trading_pair.split("-")[1]
         fee_amount = amount * price * rate
         return TradeFee(
