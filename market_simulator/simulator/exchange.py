@@ -402,6 +402,24 @@ class SimulatedExchange:
 
             self._process_fill(order, result.fill_price, result.fill_amount)
 
+    def process_trade(
+        self,
+        trading_pair: str,
+        price: Decimal,
+        amount: Decimal,
+        aggressor_side: TradeType | None,
+    ) -> None:
+        """Deliver a tape trade to the matching engine and apply resulting fills.
+
+        Fills are stamped with the exchange's current timestamp. Engines that
+        do not consume trades (default hook) produce no fills.
+        """
+        orders = list(self._order_tracker.non_conditional_orders)
+        for order, result in self._matching_engine.match_trade(
+            trading_pair, price, amount, aggressor_side, orders
+        ):
+            self._process_fill(order, result.fill_price, result.fill_amount)
+
     # -------------------------------------------------------------------
     # Internal methods
     # -------------------------------------------------------------------
@@ -488,6 +506,9 @@ class SimulatedExchange:
                 price=price,
             ),
         )
+
+        if not order.is_conditional:
+            self._matching_engine.on_order_placed(order)
 
         # For market orders, attempt immediate matching
         if order_type == OrderType.MARKET:

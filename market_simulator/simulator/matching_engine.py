@@ -6,6 +6,7 @@ Pluggable strategies for determining when and at what price orders fill.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from decimal import Decimal
 from typing import override
 
@@ -27,6 +28,20 @@ class MatchingEngine(ABC):
         Returns None if the order cannot be matched at this time.
         """
         ...
+
+    def on_order_placed(self, order: InFlightOrder) -> None:  # noqa: B027
+        """Hook called by the exchange once an order is open. Default: no-op."""
+
+    def match_trade(  # noqa: B027
+        self,
+        trading_pair: str,
+        price: Decimal,
+        amount: Decimal,
+        aggressor_side: TradeType | None,
+        orders: Iterable[InFlightOrder],
+    ) -> list[tuple[InFlightOrder, MatchResult]]:
+        """Hook delivering a tape trade. Default: no fills (trades are ignored)."""
+        return []
 
 
 class ImmediateFillEngine(MatchingEngine):
@@ -141,6 +156,104 @@ class LimitOrderEngine(MatchingEngine):
                     fill_amount=order.remaining_amount,
                 )
             return None
+
+
+class TradeThroughFillEngine(MatchingEngine):
+    """Fills resting limit orders only when tape trades trade through them.
+
+    Use for: Replay backtests driven by a trade tape, where book touch is not
+    evidence of a fill.
+    - MARKET orders keep the default behaviour (best bid/ask, as LimitOrderEngine).
+    - LIMIT / LIMIT_MAKER orders never fill in ``check_and_match`` (no book
+      touch / cross fills); they fill only via ``match_trade``.
+    - A SELL-aggressor trade at price strictly below our bid fills the bid;
+      a BUY-aggressor trade at price strictly above our ask fills the ask.
+      A trade exactly at our price does NOT fill (no fill on touch).
+    - Fill price is our limit price; fill qty is min(order remaining, trade
+      qty still unconsumed). One trade is consumed across eligible orders in
+      price priority (best price for the aggressor first), then FIFO.
+    - No look-ahead: ``match_trade`` only considers orders that are open when
+      the trade is delivered, so a trade processed before an order existed can
+      never fill it. ``_placed_seq`` (placement order) is only the FIFO
+      tiebreak; entries for filled/cancelled orders are pruned lazily.
+    - Trades without an aggressor side (``None``) are skipped, never filled,
+      and counted in ``skipped_no_side``.
+    """
+
+    def __init__(self) -> None:
+        self._seq = 0
+        self._placed_seq: dict[str, int] = {}
+        self.skipped_no_side = 0
+        self._market_engine = LimitOrderEngine()
+
+    @override
+    def check_and_match(
+        self,
+        order: InFlightOrder,
+        order_book: SimulatedOrderBook,
+    ) -> MatchResult | None:
+        if order.order_type == OrderType.MARKET:
+            return self._market_engine.check_and_match(order, order_book)
+        return None
+
+    @override
+    def on_order_placed(self, order: InFlightOrder) -> None:
+        if order.order_type in (OrderType.LIMIT, OrderType.LIMIT_MAKER):
+            self._seq += 1
+            self._placed_seq[order.client_order_id] = self._seq
+
+    @override
+    def match_trade(
+        self,
+        trading_pair: str,
+        price: Decimal,
+        amount: Decimal,
+        aggressor_side: TradeType | None,
+        orders: Iterable[InFlightOrder],
+    ) -> list[tuple[InFlightOrder, MatchResult]]:
+        open_orders = list(orders)
+        # Lazily drop bookkeeping for orders that are filled or cancelled.
+        open_ids = {o.client_order_id for o in open_orders}
+        for stale in [oid for oid in self._placed_seq if oid not in open_ids]:
+            del self._placed_seq[stale]
+        if aggressor_side is None:
+            self.skipped_no_side += 1
+            return []
+
+        # SELL aggressor hits our bids priced above the trade; BUY lifts asks below it.
+        victim = TradeType.BUY if aggressor_side == TradeType.SELL else TradeType.SELL
+        eligible = [
+            o
+            for o in open_orders
+            if o.trading_pair == trading_pair
+            and o.trade_type == victim
+            and o.client_order_id in self._placed_seq
+            and (o.price > price if victim == TradeType.BUY else o.price < price)
+        ]
+        # Best price for the aggressor first (highest bid / lowest ask), then FIFO.
+        sign = -1 if victim == TradeType.BUY else 1
+        eligible.sort(key=lambda o: (sign * o.price, self._placed_seq[o.client_order_id]))
+
+        results: list[tuple[InFlightOrder, MatchResult]] = []
+        left = amount
+        for order in eligible:
+            if left <= 0:
+                break
+            qty = min(order.remaining_amount, left)
+            if qty <= 0:
+                continue
+            left -= qty
+            results.append(
+                (
+                    order,
+                    MatchResult(
+                        fill_price=order.price,
+                        fill_amount=qty,
+                        is_partial=qty < order.remaining_amount,
+                    ),
+                )
+            )
+        return results
 
 
 class OrderBookDepthEngine(MatchingEngine):

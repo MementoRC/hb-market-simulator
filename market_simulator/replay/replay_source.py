@@ -7,7 +7,7 @@ consumes these events to drive the simulation.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 
 from market_simulator.core.types import TradeType
@@ -152,10 +152,13 @@ class ReplayDataSource:
 def apply_replay_event(
     event: ReplayEvent,
     order_books: dict[str, SimulatedOrderBook],
+    on_trade: Callable[[str, Decimal, Decimal, TradeType | None], None] | None = None,
 ) -> None:
     """Apply a replay event to the appropriate order book.
 
-    This is the standard event handler used by the simulation loop.
+    This is the standard event handler used by the simulation loop. For TRADE
+    events, ``on_trade(pair, price, amount, aggressor_side)`` is invoked after
+    the book is updated (pass ``exchange.process_trade`` for trade-through fills).
     """
     pair = event.trading_pair
     book = order_books.get(pair)
@@ -178,3 +181,7 @@ def apply_replay_event(
         # is_buyer_maker=True means sell aggressor
         side = TradeType.SELL if event.data.get("is_buyer_maker", False) else TradeType.BUY
         book.apply_trade(price, amount, side)
+        if on_trade is not None:
+            # Missing aggressor info is reported as None (engine skips it).
+            known = event.data.get("is_buyer_maker") is not None
+            on_trade(pair, price, amount, side if known else None)
