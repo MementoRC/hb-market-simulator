@@ -637,21 +637,26 @@ class SimulatedExchange:
         fill_amount: Decimal,
         timestamp: float | None = None,
         apply_to_book: bool = True,
+        is_maker: bool | None = None,
     ) -> None:
         """Process a fill: update balance, order state, emit events.
 
         ``timestamp`` overrides the exchange clock for stamping (tape fills);
         ``apply_to_book=False`` skips consuming book liquidity (the tape trade
         was already applied to the book).
+        ``is_maker`` (None = decide from order type) is forwarded to the fee
+        model only when set, so custom FeeModels with the old signature work.
         """
         now = self._current_timestamp if timestamp is None else timestamp
         # Calculate fee
+        fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
         fee = self._fee_model.calculate_fee(
             order.trading_pair,
             order.trade_type,
             order.order_type,
             fill_amount,
             fill_price,
+            **fee_kwargs,
         )
         fee_amount = fee.total_flat_fee
         fee_currency = order.quote_asset  # Default to quote

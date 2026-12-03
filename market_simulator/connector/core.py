@@ -36,7 +36,7 @@ from market_simulator.simulator.exchange import (
     SimulatedExchange,
     SimulatedExchangeConfig,
 )
-from market_simulator.simulator.fee_model import FeeModel, FlatFeeModel, ZeroFeeModel
+from market_simulator.simulator.fee_model import FeeModel, FlatFeeModel
 from market_simulator.simulator.matching_engine import LimitOrderEngine, MatchingEngine
 
 logger = logging.getLogger(__name__)
@@ -191,18 +191,7 @@ class SimulatedConnectorCore:
         is_maker: bool | None = None,
     ) -> AddedToCostTradeFee:
         """Calculate the expected fee using the simulator's fee model."""
-        if isinstance(self._fee_model, ZeroFeeModel):
-            return AddedToCostTradeFee(percent=Decimal("0"))
-
-        if isinstance(self._fee_model, FlatFeeModel):
-            if is_maker or order_type == OrderType.LIMIT_MAKER:
-                rate = self._fee_model.maker_rate
-            else:
-                rate = self._fee_model.taker_rate
-            return AddedToCostTradeFee(percent=rate)
-
-        # Fallback: zero fee
-        return AddedToCostTradeFee(percent=Decimal("0"))
+        return AddedToCostTradeFee(percent=self._fee_model.fee_rate(order_type, is_maker))
 
     # -------------------------------------------------------------------
     # Orders
