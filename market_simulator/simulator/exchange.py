@@ -402,6 +402,36 @@ class SimulatedExchange:
 
             self._process_fill(order, result.fill_price, result.fill_amount)
 
+    def process_trade(
+        self,
+        trading_pair: str,
+        price: Decimal,
+        amount: Decimal,
+        aggressor_side: TradeType | None,
+        timestamp: float | None = None,
+    ) -> None:
+        """Deliver a tape trade to the matching engine and apply resulting fills.
+
+        Fills are stamped with ``timestamp`` (the tape event time) when given,
+        else the exchange's current timestamp. The tape trade is already applied
+        to the order book by the caller, so fills here do not consume book depth.
+        Engines that do not consume trades (default hook) produce no fills.
+        """
+        orders = list(self._order_tracker.non_conditional_orders)
+        for order, result in self._matching_engine.match_trade(
+            trading_pair, price, amount, aggressor_side, orders
+        ):
+            if not order.is_open:  # cancelled/closed since the snapshot
+                continue
+            self._process_fill(
+                order,
+                result.fill_price,
+                result.fill_amount,
+                timestamp=timestamp,
+                apply_to_book=False,
+                is_maker=True,
+            )
+
     # -------------------------------------------------------------------
     # Internal methods
     # -------------------------------------------------------------------
@@ -468,8 +498,11 @@ class SimulatedExchange:
             )
             return order.client_order_id
 
-        # Transition to OPEN and emit created event
+        # Transition to OPEN and register with the engine before the order becomes
+        # observable to event listeners (so no trade can slip past registration).
         self._order_tracker.open_order(order.client_order_id, timestamp=self._current_timestamp)
+        if not order.is_conditional:
+            self._matching_engine.on_order_placed(order)
 
         event_tag = (
             MarketEvent.BuyOrderCreated
@@ -603,13 +636,19 @@ class SimulatedExchange:
         order: InFlightOrder,
         fill_price: Decimal,
         fill_amount: Decimal,
+        timestamp: float | None = None,
+        apply_to_book: bool = True,
         is_maker: bool | None = None,
     ) -> None:
         """Process a fill: update balance, order state, emit events.
 
+        ``timestamp`` overrides the exchange clock for stamping (tape fills);
+        ``apply_to_book=False`` skips consuming book liquidity (the tape trade
+        was already applied to the book).
         ``is_maker`` (None = decide from order type) is forwarded to the fee
         model only when set, so custom FeeModels with the old signature work.
         """
+        now = self._current_timestamp if timestamp is None else timestamp
         # Calculate fee
         fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
         fee = self._fee_model.calculate_fee(
@@ -639,7 +678,7 @@ class SimulatedExchange:
 
         # Update order state
         order.update_with_fill(fill_price, fill_amount, fee_amount)
-        order.last_update_timestamp = self._current_timestamp
+        order.last_update_timestamp = now
 
         # Generate trade ID
         self._trade_counter += 1
@@ -649,7 +688,7 @@ class SimulatedExchange:
         self._event_bus.trigger_event(
             MarketEvent.OrderFilled,
             OrderFilledEvent(
-                timestamp=self._current_timestamp,
+                timestamp=now,
                 order_id=order.client_order_id,
                 trading_pair=order.trading_pair,
                 trade_type=order.trade_type,
@@ -671,7 +710,7 @@ class SimulatedExchange:
             self._event_bus.trigger_event(
                 event_tag,
                 OrderCompletedEvent(
-                    timestamp=self._current_timestamp,
+                    timestamp=now,
                     order_id=order.client_order_id,
                     trading_pair=order.trading_pair,
                     order_type=order.order_type,
@@ -685,5 +724,5 @@ class SimulatedExchange:
 
         # Apply trade to order book (consume liquidity)
         order_book = self._order_books.get(order.trading_pair)
-        if order_book:
+        if order_book and apply_to_book:
             order_book.apply_trade(fill_price, fill_amount, order.trade_type)

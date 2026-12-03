@@ -251,7 +251,9 @@ class SandboxEngine:
                     continue
                 if event.timestamp > timestamp:
                     break
-                apply_replay_event(event, order_books)
+                apply_replay_event(
+                    event, order_books, on_trade=connector.sim_exchange.process_trade
+                )
                 self._events_replayed += 1
 
             self._replay_cursors[exchange_name] = timestamp
