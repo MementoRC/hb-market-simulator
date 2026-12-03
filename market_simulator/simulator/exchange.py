@@ -429,6 +429,7 @@ class SimulatedExchange:
                 result.fill_amount,
                 timestamp=timestamp,
                 apply_to_book=False,
+                is_maker=True,
             )
 
     # -------------------------------------------------------------------

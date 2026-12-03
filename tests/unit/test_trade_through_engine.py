@@ -202,6 +202,15 @@ def test_maker_fee_charged_on_resting_fill():
     assert paid == D("49000") + D("49000") * D("0.001")  # maker rate, not taker
 
 
+def test_plain_limit_through_fill_charged_maker_rate():
+    ex, _ = _make(fee_model=FlatFeeModel(maker_rate=D("0.001"), taker_rate=D("0.01")))
+    before = ex.get_balance("USDT")
+    _buy(ex, "49000", "1", OrderType.LIMIT)
+    ex.process_trade(PAIR, D("48000"), D("1"), TradeType.SELL)
+    paid = before - ex.get_balance("USDT")
+    assert paid == D("49000") + D("49000") * D("0.001")  # maker rate, not taker
+
+
 def test_csv_loader_preserves_missing_aggressor_as_unknown(tmp_path):
     from market_simulator.replay.data_loader import load_trades_csv
 
