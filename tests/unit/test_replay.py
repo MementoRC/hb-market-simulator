@@ -9,10 +9,12 @@ from market_simulator.core.types import TradeType
 from market_simulator.replay.data_loader import (
     auto_load,
     load_candles_csv,
+    load_order_book_diffs_csv,
+    load_order_book_diffs_parquet,
     load_order_book_snapshots_csv,
     load_trades_csv,
 )
-from market_simulator.replay.data_types import ReplayEventType
+from market_simulator.replay.data_types import ReplayEvent, ReplayEventType
 from market_simulator.replay.replay_source import ReplayDataSource, apply_replay_event
 from market_simulator.simulator.order_book import SimulatedOrderBook
 
@@ -128,6 +130,55 @@ class TestAutoLoad:
         with pytest.raises(ValueError, match="No loader"):
             auto_load(p, "trades")
 
+    def test_auto_detect_csv_order_book_diffs(self, diffs_csv):
+        data = auto_load(diffs_csv, "order_book_diffs", trading_pair="BTC-USDT")
+        assert len(data) == 2
+        assert data[0]["trading_pair"] == "BTC-USDT"
+
+
+DIFFS_CSV = (
+    "timestamp,trading_pair,side,price,quantity\n"
+    "1000.0,BTC-USDT,bid,50000,1.5\n"
+    "1000.0,BTC-USDT,ask,50100,0\n"
+    "1001.0,BTC-USDT,buy,49900,2\n"
+)
+
+
+@pytest.fixture
+def diffs_csv(tmp_path) -> Path:
+    p = tmp_path / "diffs.csv"
+    p.write_text(DIFFS_CSV)
+    return p
+
+
+class TestLoadOrderBookDiffs:
+    def test_csv_groups_by_timestamp_and_keeps_zero_qty(self, diffs_csv):
+        diffs = load_order_book_diffs_csv(diffs_csv)
+        assert [d["timestamp"] for d in diffs] == [1000.0, 1001.0]
+        assert diffs[0]["bid_diffs"] == [(Decimal("50000"), Decimal("1.5"))]
+        assert diffs[0]["ask_diffs"] == [(Decimal("50100"), Decimal("0"))]
+        assert diffs[1]["bid_diffs"] == [(Decimal("49900"), Decimal("2"))]
+        assert diffs[1]["ask_diffs"] == []
+
+    def test_parquet(self, tmp_path):
+        pd = pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        path = tmp_path / "diffs.parquet"
+        pd.DataFrame(
+            {
+                "timestamp": [1000.0, 1000.0],
+                "trading_pair": ["BTC-USDT", "BTC-USDT"],
+                "side": ["bid", "ask"],
+                "price": ["50000", "50100"],
+                "quantity": ["1.5", "0"],
+            }
+        ).to_parquet(path)
+        diffs = load_order_book_diffs_parquet(path)
+        assert len(diffs) == 1
+        assert diffs[0]["bid_diffs"] == [(Decimal("50000"), Decimal("1.5"))]
+        assert diffs[0]["ask_diffs"] == [(Decimal("50100"), Decimal("0"))]
+        assert auto_load(path, "order_book_diffs")[0]["timestamp"] == 1000.0
+
 
 # ---------------------------------------------------------------------------
 # ReplayDataSource tests
@@ -196,6 +247,72 @@ class TestReplayDataSource:
         source = ReplayDataSource()
         source.add_order_book_snapshots(snapshots)
         assert source.event_count == 2
+
+    def test_add_order_book_diffs_applies_to_book(self, diffs_csv):
+        source = ReplayDataSource()
+        source.add_order_book_snapshots(
+            [
+                {
+                    "timestamp": 999.0,
+                    "trading_pair": "BTC-USDT",
+                    "bids": [(Decimal("50000"), Decimal("1"))],
+                    "asks": [(Decimal("50100"), Decimal("1"))],
+                }
+            ]
+        )
+        source.add_order_book_diffs(load_order_book_diffs_csv(diffs_csv, "BTC-USDT"))
+        book = SimulatedOrderBook("BTC-USDT")
+        events = list(source.events())
+        assert [e.event_type for e in events] == [
+            ReplayEventType.ORDER_BOOK_SNAPSHOT,
+            ReplayEventType.ORDER_BOOK_DIFF,
+            ReplayEventType.ORDER_BOOK_DIFF,
+        ]
+        for e in events:
+            apply_replay_event(e, {"BTC-USDT": book})
+        assert book.get_depth(TradeType.BUY, 10) == [
+            (Decimal("50000"), Decimal("1.5")),
+            (Decimal("49900"), Decimal("2")),
+        ]
+        assert book.get_depth(TradeType.SELL, 10) == []
+
+    def test_same_timestamp_ties_ordered_by_type_then_insertion(self):
+        source = ReplayDataSource()
+        source.add_trades(
+            [
+                {"timestamp": 5.0, "trading_pair": "P", "price": 1, "amount": 1, "tag": "t1"},
+                {"timestamp": 5.0, "trading_pair": "P", "price": 1, "amount": 1, "tag": "t2"},
+            ]
+        )
+        source.add_order_book_diffs(
+            [{"timestamp": 5.0, "trading_pair": "P", "bid_diffs": [], "ask_diffs": []}]
+        )
+        source.add_order_book_snapshots(
+            [{"timestamp": 5.0, "trading_pair": "P", "bids": [], "asks": []}]
+        )
+        events = list(source.events())
+        assert [e.event_type for e in events] == [
+            ReplayEventType.ORDER_BOOK_SNAPSHOT,
+            ReplayEventType.ORDER_BOOK_DIFF,
+            ReplayEventType.TRADE,
+            ReplayEventType.TRADE,
+        ]
+        assert [e.data.get("tag") for e in events[2:]] == ["t1", "t2"]
+
+    def test_tape_events_keep_insertion_order_and_precede_float_events_at_same_ns(self):
+        source = ReplayDataSource()
+        source.add_order_book_snapshots(
+            [{"timestamp": 1.0, "trading_pair": "P", "bids": [], "asks": []}]
+        )
+        tape_events = [
+            ReplayEvent(1.0, ReplayEventType.TRADE, "P", {"n": 0}, ts_ns=1_000_000_000, seq=0),
+            ReplayEvent(1.0, ReplayEventType.ORDER_BOOK_DIFF, "P", {"n": 1}, ts_ns=1_000_000_000),
+        ]
+        source._events.extend(tape_events)  # noqa: SLF001
+        source._sorted = False  # noqa: SLF001
+        events = list(source.events())
+        assert [e.data.get("n") for e in events[:2]] == [0, 1]
+        assert events[2].event_type == ReplayEventType.ORDER_BOOK_SNAPSHOT
 
 
 # ---------------------------------------------------------------------------

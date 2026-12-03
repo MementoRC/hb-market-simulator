@@ -28,6 +28,15 @@ class ReplayEvent:
     event_type: ReplayEventType
     trading_pair: str
     data: dict  # event-specific payload
+    ts_ns: int | None = None  # exact integer-ns time (tape events); None for float-only data
+    seq: int | None = None  # per-stream recorder sequence (tape events)
+
+
+def event_time_ns(event: ReplayEvent) -> int:
+    """Exact nanosecond time of an event: ``ts_ns`` if set, else rounded from seconds."""
+    if event.ts_ns is not None:
+        return event.ts_ns
+    return round(event.timestamp * 1_000_000_000)
 
 
 @dataclass(frozen=True)

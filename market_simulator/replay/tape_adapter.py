@@ -1,0 +1,136 @@
+"""Adapter from hb-tape recordings (data_type_primitives.tape) to ReplayEvent streams.
+
+Ordering: events are yielded in ``merge_tapes`` order, i.e. by ``recv_ts_ns`` and then, for
+equal ns, source order and file line order. ``seq`` is assigned per
+``(venue, trading_pair, kind)`` stream, so it is NOT comparable across kinds and events must
+never be re-sorted across kinds by ``seq``; it is carried only for diagnostics.
+
+Gap resync: per ``(venue, trading_pair)`` the book is INVALID from the start until the first
+snapshot. A gap on a book stream (``book_delta`` or ``book_snapshot``) invalidates it again.
+Deltas are dropped while the book is invalid; a snapshot re-validates it. Trade-stream gaps
+are counted but never invalidate the book, and trades always pass.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+
+from data_type_primitives.tape import (
+    BookDeltaRecord,
+    BookSnapshotRecord,
+    QuoteRecord,
+    TapeGap,
+    TradeRecord,
+    merge_tapes,
+    ns_to_seconds,
+)
+
+from market_simulator.replay.data_types import ReplayEvent, ReplayEventType
+
+_BOOK_KINDS = ("book_delta", "book_snapshot")
+
+
+@dataclass
+class TapeReplayStats:
+    """Counters describing what the adapter emitted, dropped and detected."""
+
+    gaps: list[TapeGap] = field(default_factory=list)
+    gaps_by_gap_kind: Counter[str] = field(default_factory=Counter)
+    gaps_by_record_kind: Counter[str] = field(default_factory=Counter)
+    snapshots: int = 0
+    deltas: int = 0
+    trades: int = 0
+    quotes_skipped: int = 0
+    deltas_dropped: int = 0
+    deltas_dropped_before_first_snapshot: int = 0
+
+    @property
+    def gaps_total(self) -> int:
+        return len(self.gaps)
+
+
+def _levels(levels: tuple) -> list[tuple[Decimal, Decimal]]:
+    return [(entry.price, entry.quantity) for entry in levels]
+
+
+def _common(record: BookSnapshotRecord | BookDeltaRecord | TradeRecord) -> dict:
+    return {
+        "trading_pair": record.trading_pair,
+        "timestamp": ns_to_seconds(record.recv_ts_ns),
+        "venue": record.venue,
+        "recv_ts_ns": record.recv_ts_ns,
+        "exch_ts_ns": record.exch_ts_ns,
+        "seq": record.seq,
+        "venue_seq": record.venue_seq,
+    }
+
+
+def _event(
+    record: BookSnapshotRecord | BookDeltaRecord | TradeRecord,
+    event_type: ReplayEventType,
+    data: dict,
+) -> ReplayEvent:
+    return ReplayEvent(
+        timestamp=data["timestamp"],
+        event_type=event_type,
+        trading_pair=record.trading_pair,
+        data=data,
+        ts_ns=record.recv_ts_ns,
+        seq=record.seq,
+    )
+
+
+def iter_tape_events(
+    *paths: str | Path, stats: TapeReplayStats | None = None
+) -> Iterator[ReplayEvent]:
+    """Yield ReplayEvents from one or more tapes, merged by ``recv_ts_ns``.
+
+    ``stats`` (if given) is updated as the iterator is consumed.
+    """
+    stats = stats if stats is not None else TapeReplayStats()
+    valid_books: set[tuple[str, str]] = set()
+    seen_snapshot: set[tuple[str, str]] = set()
+
+    for item in merge_tapes(*paths, emit_gaps=True):
+        if isinstance(item, TapeGap):
+            stats.gaps.append(item)
+            stats.gaps_by_gap_kind[item.gap_kind] += 1
+            stats.gaps_by_record_kind[item.record_kind] += 1
+            if item.record_kind in _BOOK_KINDS:
+                valid_books.discard((item.venue, item.trading_pair))
+            continue
+
+        key = (item.venue, item.trading_pair)
+        if isinstance(item, BookSnapshotRecord):
+            valid_books.add(key)
+            seen_snapshot.add(key)
+            stats.snapshots += 1
+            data = _common(item)
+            data["bids"] = _levels(item.bids)
+            data["asks"] = _levels(item.asks)
+            yield _event(item, ReplayEventType.ORDER_BOOK_SNAPSHOT, data)
+        elif isinstance(item, BookDeltaRecord):
+            if key not in valid_books:
+                stats.deltas_dropped += 1
+                if key not in seen_snapshot:
+                    stats.deltas_dropped_before_first_snapshot += 1
+                continue
+            stats.deltas += 1
+            data = _common(item)
+            data["bid_diffs"] = _levels(item.bids)
+            data["ask_diffs"] = _levels(item.asks)
+            yield _event(item, ReplayEventType.ORDER_BOOK_DIFF, data)
+        elif isinstance(item, TradeRecord):
+            stats.trades += 1
+            data = _common(item)
+            data["price"] = item.price
+            data["amount"] = item.size
+            data["is_buyer_maker"] = item.side.name == "SELL"
+            data["trade_id"] = item.trade_id
+            yield _event(item, ReplayEventType.TRADE, data)
+        elif isinstance(item, QuoteRecord):
+            stats.quotes_skipped += 1
