@@ -131,6 +131,7 @@ def iter_tape_events(
             data["amount"] = item.size
             data["is_buyer_maker"] = item.side.name == "SELL"
             data["trade_id"] = item.trade_id
+            data["book_authoritative"] = True
             yield _event(item, ReplayEventType.TRADE, data)
         elif isinstance(item, QuoteRecord):
             stats.quotes_skipped += 1

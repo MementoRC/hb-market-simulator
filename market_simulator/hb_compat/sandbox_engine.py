@@ -274,12 +274,20 @@ class SandboxEngine:
         fill from the record that was visible when it was placed. Records with equal
         ``recv_ts_ns`` each get their own callback and follow the same rule.
 
+        Records with event time below ``start_timestamp`` are skipped and iteration stops
+        after ``end_timestamp`` (no error is raised).
+
         ``ticks_processed`` in the result is the number of records stepped.
         """
         self._prepare_connectors()
+        start = self._config.start_timestamp
         end = self._config.end_timestamp
+        # Like run(): only records inside [start_timestamp, end_timestamp] are stepped; earlier
+        # ones are skipped and later ones end the run. The clock is seeded from the first
+        # in-window record (reset first so a rounded float start can never be "ahead").
+        self._clock.reset()
         streams = [
-            (name, self._connectors[name], source.events(end_time=end))
+            (name, self._connectors[name], source.events(start_time=start, end_time=end))
             for name, source in self._replay_sources.items()
         ]
         merged = heapq.merge(
@@ -305,7 +313,7 @@ class SandboxEngine:
                 on_event(event, self._connectors)
             count += 1
 
-        return self._build_result(self._config.start_timestamp, end, count)
+        return self._build_result(start, end, count)
 
     # -------------------------------------------------------------------
     # Internal

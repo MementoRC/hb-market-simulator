@@ -225,7 +225,11 @@ def apply_replay_event(
         amount = Decimal(str(event.data["amount"]))
         # is_buyer_maker=True means sell aggressor
         side = TradeType.SELL if event.data.get("is_buyer_maker", False) else TradeType.BUY
-        book.apply_trade(price, amount, side)
+        if event.data.get("book_authoritative"):
+            # Tape deltas carry absolute sizes: the book already reflects this trade.
+            book.record_trade_price(price)
+        else:
+            book.apply_trade(price, amount, side)
         if on_trade is not None:
             # Missing aggressor info is reported as None (engine skips it).
             known = event.data.get("is_buyer_maker") is not None

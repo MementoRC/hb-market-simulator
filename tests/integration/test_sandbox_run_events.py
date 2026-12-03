@@ -7,7 +7,7 @@ from pathlib import Path
 
 from data_type_primitives.common import TradeType as DtpTradeType
 from data_type_primitives.order_book import OrderBookEntry
-from data_type_primitives.tape import BookSnapshotRecord, TapeWriter, TradeRecord
+from data_type_primitives.tape import BookSnapshotRecord, TapeWriter, TradeRecord, ns_to_seconds
 
 from market_simulator.core.types import OrderType as SimOrderType
 from market_simulator.hb_compat.sandbox_engine import SandboxConfig, SandboxEngine
@@ -49,8 +49,10 @@ def _write_tape(path: Path, trade_ns: list[int]) -> Path:
     return path
 
 
-def _engine(path: Path) -> SandboxEngine:
+def _engine(path: Path, window: tuple[float, float] = (0.0, 0.0)) -> SandboxEngine:
     config = SandboxConfig(
+        start_timestamp=window[0],
+        end_timestamp=window[1],
         exchanges=[
             SimulatedExchangeConfig(
                 name="sim_ex",
@@ -119,6 +121,19 @@ class TestRunEventsNoLookAhead:
         # t1 and t2 share recv_ts_ns, yet t2 (later in line order) is the first fill source.
         assert rec.filled_after["t2"] == Decimal("0.1")
         assert result.orders_filled == 1
+
+    def test_configured_window_skips_early_and_stops_after_end(self, tmp_path):
+        ns = [BASE_NS + i * MS for i in range(1, 5)]  # t1..t4
+        path = _write_tape(tmp_path / "t.tape", ns)
+        window = (ns_to_seconds(ns[1]), ns_to_seconds(ns[2]))  # t2..t3 inclusive
+        engine = _engine(path, window)
+        rec = _Recorder(engine, place_on="never")
+
+        result = engine.run_events(rec)
+
+        assert rec.seen == ["t2", "t3"]
+        assert rec.clock_ns == [ns[1], ns[2]]
+        assert result.ticks_processed == 2
 
     def test_order_placed_on_last_record_never_fills(self, tmp_path):
         engine, rec, result = _run(tmp_path, [BASE_NS + MS, BASE_NS + 2 * MS], place_on="t2")

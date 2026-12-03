@@ -343,6 +343,18 @@ class TestApplyReplayEvent:
         assert book.best_bid == Decimal("50000")
         assert book.best_ask == Decimal("50100")
 
+    def test_legacy_trade_without_flag_mutates_book(self):
+        book = SimulatedOrderBook("BTC-USDT")
+        book.apply_snapshot(bids=[(Decimal("50000"), Decimal("5"))], asks=[])
+        trade = ReplayEvent(
+            1.0,
+            ReplayEventType.TRADE,
+            "BTC-USDT",
+            {"price": "50000", "amount": "2", "is_buyer_maker": True},
+        )
+        apply_replay_event(trade, {"BTC-USDT": book})
+        assert book.get_depth(TradeType.BUY, 1) == [(Decimal("50000"), Decimal("3"))]
+
     def test_apply_trade(self):
         book = SimulatedOrderBook("BTC-USDT")
         book.apply_snapshot(

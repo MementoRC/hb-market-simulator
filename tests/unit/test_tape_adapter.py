@@ -96,12 +96,12 @@ class TestRoundTrip:
         b.snapshot(*s0)
         b.delta(bids=[(100, 4)], asks=[(101, 0), (103, 2)])
         b.delta(bids=[(98, 1)])
+        b.delta(asks=[(102, 5)])  # venue publishes the book update BEFORE the trade print
         b.trade(102, 1, DtpTradeType.BUY)
-        b.delta(asks=[(102, 5)])  # absolute size after the trade
         b.snapshot(*s1)
         b.delta(bids=[(99, 0), (97, 7)], asks=[(104, 3)])
-        b.trade(100, 1, DtpTradeType.SELL)
         b.delta(bids=[(100, 3)])
+        b.trade(100, 1, DtpTradeType.SELL)
         b.snapshot(*s2)
         path = b.write(tmp_path / "t.tape")
 
@@ -202,6 +202,22 @@ class TestTrades:
         )
         assert sell.ts_ns == BASE_NS + MS
         assert buy.timestamp == ns_to_seconds(BASE_NS + 2 * MS)
+
+    def test_tape_trade_is_book_authoritative_and_keeps_last_price(self, tmp_path):
+        b = TapeBuilder()
+        b.snapshot([(100, 5)], [(101, 4)])
+        b.trade(100, 2, DtpTradeType.SELL)
+        path = b.write(tmp_path / "t.tape")
+        calls = []
+        book = SimulatedOrderBook(PAIR)
+        source = ReplayDataSource()
+        source.add_tape(path)
+        for event in source.events():
+            assert event.data.get("book_authoritative", True) is True
+            apply_replay_event(event, {PAIR: book}, on_trade=lambda *a: calls.append(a))
+        assert book.get_depth(TradeType.BUY, 10) == [(D(100), D(5))]  # not reduced
+        assert book.last_trade_price == D(100)
+        assert len(calls) == 1  # on_trade still invoked
 
     def test_trade_gap_does_not_drop_deltas(self, tmp_path):
         b = TapeBuilder()
