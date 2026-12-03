@@ -603,15 +603,22 @@ class SimulatedExchange:
         order: InFlightOrder,
         fill_price: Decimal,
         fill_amount: Decimal,
+        is_maker: bool | None = None,
     ) -> None:
-        """Process a fill: update balance, order state, emit events."""
+        """Process a fill: update balance, order state, emit events.
+
+        ``is_maker`` (None = decide from order type) is forwarded to the fee
+        model only when set, so custom FeeModels with the old signature work.
+        """
         # Calculate fee
+        fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
         fee = self._fee_model.calculate_fee(
             order.trading_pair,
             order.trade_type,
             order.order_type,
             fill_amount,
             fill_price,
+            **fee_kwargs,
         )
         fee_amount = fee.total_flat_fee
         fee_currency = order.quote_asset  # Default to quote
