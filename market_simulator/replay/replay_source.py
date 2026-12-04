@@ -8,7 +8,6 @@ consumes these events to drive the simulation.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -48,13 +47,21 @@ class ReplayDataSource:
         self._tapes: list[LoadedTape] = []
         self._tape_book_pairs: set[str] = set()
         self._plain_book_pairs: set[str] = set()
+        self._tape_pairs: set[str] = set()
+        self._plain_trade_pairs: set[str] = set()
 
     def add_trades(self, trades: list[dict]) -> None:
         """Add trade records to the replay stream.
 
         Each dict must have: timestamp, trading_pair, price, amount, is_buyer_maker
         Optional: trade_id
+
+        Raises ``ValueError`` for a trading pair that has tape data (tape trades are the
+        authoritative trade source for that pair).
         """
+        pairs = {t["trading_pair"] for t in trades}
+        self._check_no_trade_mix(pairs & self._tape_pairs)
+        self._plain_trade_pairs |= pairs
         for t in trades:
             self._events.append(
                 ReplayEvent(
@@ -175,14 +182,17 @@ class ReplayDataSource:
         each call (earlier ones are stale).
 
         A trading pair that has tape book data cannot also have non-tape snapshots/diffs
-        (in either order of adding): ``ValueError``. Non-tape trades for a tape-book pair
-        are treated as ``book_authoritative`` (they only update the last trade price).
+        (in either order of adding): ``ValueError``. Likewise non-tape (CSV) trades cannot
+        share a trading pair with any tape data: ``ValueError``.
         """
         tapes = [*self._tapes, *(load_tape(p) for p in paths)]
         stats = TapeReplayStats()
         tape_events = list(replay_events(tapes, stats))
         tape_book_pairs = {e.trading_pair for e in tape_events if e.event_type in _BOOK_TYPES}
         self._check_no_mix(tape_book_pairs & self._plain_book_pairs)
+        tape_pairs = {e.trading_pair for e in tape_events}
+        self._check_no_trade_mix(tape_pairs & self._plain_trade_pairs)
+        self._tape_pairs = tape_pairs
         self._events = [e for e in self._events if e.ts_ns is None]
         self._events.extend(tape_events)
         self._tapes = tapes
@@ -195,6 +205,15 @@ class ReplayDataSource:
         if pairs:
             raise ValueError(
                 f"Mixing tape book data and non-tape snapshots/diffs for the same trading "
+                f"pair is unsupported: {sorted(pairs)}; "
+                f"use separate ReplayDataSource instances per segment"
+            )
+
+    @staticmethod
+    def _check_no_trade_mix(pairs: set[str]) -> None:
+        if pairs:
+            raise ValueError(
+                f"Mixing tape data and non-tape (CSV) trades for the same trading "
                 f"pair is unsupported: {sorted(pairs)}; "
                 f"use separate ReplayDataSource instances per segment"
             )
@@ -235,18 +254,7 @@ class ReplayDataSource:
                 continue
             if end_time is not None and event.timestamp > end_time:
                 break
-            yield self._materialize(event)
-
-    def _materialize(self, event: ReplayEvent) -> ReplayEvent:
-        """Non-tape trades of a tape-book pair only update the last price (never depth)."""
-        if (
-            event.event_type == ReplayEventType.TRADE
-            and event.ts_ns is None
-            and event.trading_pair in self._tape_book_pairs
-            and not event.data.get("book_authoritative")
-        ):
-            return replace(event, data={**event.data, "book_authoritative": True})
-        return event
+            yield event
 
     @property
     def time_range(self) -> tuple[float, float] | None:

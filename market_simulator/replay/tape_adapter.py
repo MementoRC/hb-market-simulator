@@ -187,9 +187,11 @@ def _boundaries(tapes: Sequence[LoadedTape]) -> dict[tuple[int, int], list[_Boun
             if prev is None or seq == prev + 1:
                 continue
             rec = tape.items[pos][1]
-            # A delta stream break after this file's own snapshot of the pair is already resynced.
-            snap = tape.first.get((key[0], key[1], "book_snapshot"))
-            resynced = key[2] == "book_delta" and snap is not None and snap[1] < pos
+            # A break after this file's own snapshot/quote of the pair is already resynced.
+            resynced = any(
+                (fresh := tape.first.get((key[0], key[1], kind))) is not None and fresh[1] < pos
+                for kind in ("book_snapshot", "quote")
+            )
             out.setdefault((i, pos), []).append(
                 _Boundary(
                     key[0],
@@ -223,9 +225,11 @@ class _Replayer:
         self.valid: set[tuple[str, str]] = set()
         self.seen_snapshot: set[tuple[str, str]] = set()
 
-    def _invalidate(self, g: TapeGap | _Boundary, eff: int) -> list[ReplayEvent]:
+    def _invalidate(
+        self, g: TapeGap | _Boundary, eff: int, *, force: bool = False
+    ) -> list[ReplayEvent]:
         key = (g.venue, g.trading_pair)
-        if g.record_kind in _BOOK_KINDS and key in self.valid:
+        if (force or g.record_kind in _BOOK_KINDS) and key in self.valid:
             self.valid.discard(key)
             self.stats.book_resets += 1
             return [_book_reset_event(g, max(eff, g.recv_ts_ns))]
@@ -255,7 +259,11 @@ class _Replayer:
                     b.recv_ts_ns,
                 )
             )
-        return self._invalidate(b, eff) if b.invalidates else []
+        if not b.invalidates:
+            return []
+        # A restart on ANY stream (e.g. a trade before the first fresh quote) drops the
+        # previous session's book, including quote-built L1 depth, until a fresh snapshot/quote.
+        return self._invalidate(b, eff, force=b.session_break)
 
     def record(self, item: TapeRecord, eff: int) -> list[ReplayEvent]:
         key = (item.venue, item.trading_pair)

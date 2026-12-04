@@ -269,7 +269,8 @@ class TestRunEventsNoLookAhead:
 
         engine.run_events(lambda e, c: seen.append(e.data.get("trade_id", "snapshot")))
 
-        assert seen == ["snapshot", "t1", "later"]
+        # b.tape restarts seq at 0: a session break emits an empty-book reset (a "snapshot")
+        assert seen == ["snapshot", "t1", "snapshot", "later"]
 
     def test_limit_order_fills_by_trade_through_on_quote_built_book(self, tmp_path):
         path = tmp_path / "q.tape"

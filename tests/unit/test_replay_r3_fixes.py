@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from data_type_primitives.common import TradeType as DtpTradeType
 from data_type_primitives.order_book import OrderBookEntry
 from data_type_primitives.tape import (
@@ -232,26 +233,78 @@ class TestQuotes:
 
 
 class TestTapeBookTradesAuthoritative:
-    def test_csv_trade_for_tape_book_pair_does_not_consume_depth(self, tmp_path):
-        path = _write(tmp_path / "t.tape", [_snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)])])
+    def test_tape_trade_does_not_consume_depth(self, tmp_path):
+        path = _write(
+            tmp_path / "t.tape",
+            [_snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)]), _trade(BASE_NS + 2 * MS, 0)],
+        )
         source = ReplayDataSource()
-        csv_trade = {"timestamp": 1.0, "trading_pair": PAIR, "price": 100, "amount": 2}
-        other = {"timestamp": 1.0, "trading_pair": "ETH-USDT", "price": 5, "amount": 1}
-        source.add_trades([csv_trade, other])
         source.add_tape(path)
-
-        trades = {
-            e.trading_pair: e for e in source.events() if e.event_type == ReplayEventType.TRADE
-        }
-        assert trades[PAIR].data["book_authoritative"] is True
-        assert "book_authoritative" not in trades["ETH-USDT"].data
-        assert "book_authoritative" not in csv_trade  # caller's dict untouched
+        (trade,) = [e for e in source.events() if e.event_type == ReplayEventType.TRADE]
+        assert trade.data["book_authoritative"] is True
 
         book = SimulatedOrderBook(PAIR)
         book.apply_snapshot(bids=[(D(100), D(5))], asks=[(D(101), D(4))])
-        apply_replay_event(trades[PAIR], {PAIR: book})
+        apply_replay_event(trade, {PAIR: book})
         assert book.get_depth(TradeType.BUY, 10) == [(D(100), D(5))]
         assert book.last_trade_price == D(100)
+
+    def test_csv_trades_on_other_pairs_still_allowed(self, tmp_path):
+        path = _write(tmp_path / "t.tape", [_snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)])])
+        source = ReplayDataSource()
+        source.add_trades([{"timestamp": 1.0, "trading_pair": "ETH-USDT", "price": 5, "amount": 1}])
+        source.add_tape(path)
+        assert source.event_count == 2
+
+    def test_csv_trade_then_tape_for_same_pair_raises(self, tmp_path):
+        path = _write(tmp_path / "t.tape", [_trade(BASE_NS + MS, 0)])
+        source = ReplayDataSource()
+        source.add_trades([{"timestamp": 1.0, "trading_pair": PAIR, "price": 100, "amount": 2}])
+        with pytest.raises(ValueError, match="Mixing tape"):
+            source.add_tape(path)
+        assert source.event_count == 1
+
+    def test_tape_then_csv_trade_for_same_pair_raises(self, tmp_path):
+        path = _write(tmp_path / "t.tape", [_trade(BASE_NS + MS, 0)])
+        source = ReplayDataSource()
+        source.add_tape(path)
+        with pytest.raises(ValueError, match="Mixing tape"):
+            source.add_trades([{"timestamp": 1.0, "trading_pair": PAIR, "price": 1, "amount": 1}])
+
+
+class TestSessionBreakClearsQuoteBook:
+    def test_restart_trade_before_first_quote_sees_empty_book(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_quote(BASE_NS + MS, 0), _trade(BASE_NS + 2 * MS, 0), _trade(BASE_NS + 3 * MS, 1)],
+        )
+        b = _write(
+            tmp_path / "b.tape",
+            [_trade(BASE_NS + 10 * MS, 1, "b1"), _quote(BASE_NS + 11 * MS, 0, (90, 1), (91, 2))],
+        )
+        source = ReplayDataSource()
+        source.add_tape(a)
+        stats = source.add_tape(b)
+        assert stats.session_breaks >= 1
+
+        book = SimulatedOrderBook(PAIR)
+        for event in source.events():
+            apply_replay_event(event, {PAIR: book})
+            if event.data.get("trade_id") == "b1":
+                assert book.get_depth(TradeType.BUY, 10) == []
+                assert book.get_depth(TradeType.SELL, 10) == []
+        assert book.get_depth(TradeType.BUY, 10) == [(D(90), D(1))]
+
+    def test_restart_with_fresh_quote_first_keeps_quote(self, tmp_path):
+        a = _write(tmp_path / "a.tape", [_quote(BASE_NS + MS, 0), _trade(BASE_NS + 2 * MS, 1)])
+        b = _write(
+            tmp_path / "b.tape",
+            [_quote(BASE_NS + 10 * MS, 0, (90, 1), (91, 2)), _trade(BASE_NS + 11 * MS, 1, "b1")],
+        )
+        source = ReplayDataSource()
+        source.add_tape(a)
+        source.add_tape(b)
+        assert _book_of(source).get_depth(TradeType.BUY, 10) == [(D(90), D(1))]
 
 
 def _two_exchange_engine() -> SandboxEngine:
