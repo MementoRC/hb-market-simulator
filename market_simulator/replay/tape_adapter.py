@@ -14,7 +14,12 @@ snapshot. A gap on a book stream (``book_delta`` or ``book_snapshot``) invalidat
 A valid book that is invalidated also gets an empty ORDER_BOOK_SNAPSHOT event
 (``data["reset_reason"] == "gap"``) so no stale depth stays visible or fillable until the next
 snapshot. Deltas are dropped while the book is invalid; a snapshot re-validates it.
-Trade-stream gaps are counted but never invalidate the book, and trades always pass.
+Trade-stream gaps are counted but never invalidate the book.
+
+Session epochs: per ``(venue, pair)`` a session break (seq restarts at 1; see
+``_classify``) resets the book before the triggering record and starts a new epoch. Records
+tagged with an older epoch (overlapping files of the previous session) are dropped and counted
+in ``stale_records_dropped``; they never touch the book or trigger fills.
 """
 
 from __future__ import annotations
@@ -60,6 +65,7 @@ class TapeReplayStats:
     deltas_dropped: int = 0
     deltas_dropped_before_first_snapshot: int = 0
     book_resets: int = 0
+    stale_records_dropped: int = 0
 
     @property
     def gaps_total(self) -> int:
@@ -141,11 +147,19 @@ class LoadedTape:
     items: list[tuple[int, TapeRecord | TapeGap]]
     first: dict[_StreamKey, tuple[int, int]]
     last: dict[_StreamKey, int]
+    pairs: frozenset[str] = frozenset()
+    book_pairs: frozenset[str] = frozenset()
+
+
+_PairKey = tuple[str, str]
 
 
 @dataclass(frozen=True)
 class _Boundary:
-    """Cross-file seq discontinuity, positioned before the first record of its stream."""
+    """Cross-file seq discontinuity, positioned before the first record of its stream.
+
+    ``epoch`` is the pair's session epoch from this point on (incremented by a break).
+    """
 
     venue: str
     trading_pair: str
@@ -154,7 +168,7 @@ class _Boundary:
     got: int
     recv_ts_ns: int
     session_break: bool
-    invalidates: bool = True
+    epoch: int
 
 
 def load_tape(path: str | Path) -> LoadedTape:
@@ -173,48 +187,92 @@ def load_tape(path: str | Path) -> LoadedTape:
         first.setdefault(key, (item.seq, len(items)))
         last[key] = item.seq
         items.append((eff, item))
-    return LoadedTape(reader.header.created_ts_ns, items, first, last)
+    book_types = (BookSnapshotRecord, BookDeltaRecord, QuoteRecord)
+    pairs = frozenset(k[1] for k in first)
+    book_pairs = frozenset(item.trading_pair for _, item in items if isinstance(item, book_types))
+    return LoadedTape(reader.header.created_ts_ns, items, first, last, pairs, book_pairs)
 
 
-def _boundaries(tapes: Sequence[LoadedTape]) -> dict[tuple[int, int], list[_Boundary]]:
-    """Cross-file seq checks: files ordered by header ``created_ts_ns`` (then registration)."""
-    last: dict[_StreamKey, int] = {}
+def _classify(
+    seq: int, prev: tuple[int, int] | None, cur: int, *, first_of_pair: bool, seen: bool
+) -> str | None:
+    """Return ``"break"``, ``"gap"`` or ``None`` for a stream's first seq in a file.
+
+    RULE: ``prev + 1`` is continuous; ``seq == 1`` is a session break; anything else is a gap.
+    A pair's first record in a file breaks on seq 1 whenever the pair has ANY history; a later
+    stream breaks only against history from the current session epoch. ``prev`` is
+    ``(last seq, epoch)``.
+    """
+    if prev is not None and seq == prev[0] + 1:
+        return None
+    if seq == 1 and (seen if first_of_pair else prev is not None and prev[1] == cur):
+        return "break"
+    if seq != 1 and prev is not None and prev[1] == cur:
+        return "gap"
+    return None
+
+
+def _boundaries(
+    tapes: Sequence[LoadedTape],
+) -> tuple[dict[tuple[int, int], list[_Boundary]], dict[int, dict[_PairKey, int]]]:
+    """Cross-file seq checks and session epochs.
+
+    Files are ordered by header ``created_ts_ns`` (then registration). Returns the boundaries
+    keyed by ``(file, position)`` and each file's starting epoch per pair.
+    """
+    epoch: dict[_PairKey, int] = {}
+    last: dict[_StreamKey, tuple[int, int]] = {}
+    seen: set[_PairKey] = set()
     out: dict[tuple[int, int], list[_Boundary]] = {}
+    starts: dict[int, dict[_PairKey, int]] = {}
     for i in sorted(range(len(tapes)), key=lambda n: (tapes[n].created_ts_ns, n)):
         tape = tapes[i]
-        for key, (seq, pos) in tape.first.items():
+        starts[i] = dict(epoch)
+        opened: set[_PairKey] = set()
+        for key, (seq, pos) in sorted(tape.first.items(), key=lambda kv: kv[1][1]):
+            pair = (key[0], key[1])
             prev = last.get(key)
-            if prev is None or seq == prev + 1:
+            cur = epoch.get(pair, 0)
+            verdict = _classify(seq, prev, cur, first_of_pair=pair not in opened, seen=pair in seen)
+            opened.add(pair)
+            if verdict is None:
                 continue
-            rec = tape.items[pos][1]
-            # A break after this file's own snapshot/quote of the pair is already resynced.
-            resynced = any(
-                (fresh := tape.first.get((key[0], key[1], kind))) is not None and fresh[1] < pos
-                for kind in ("book_snapshot", "quote")
-            )
+            is_break = verdict == "break"
+            if is_break:
+                cur += 1
+                epoch[pair] = cur
             out.setdefault((i, pos), []).append(
                 _Boundary(
                     key[0],
                     key[1],
                     key[2],
-                    prev + 1,
+                    prev[0] + 1 if prev is not None else 1,
                     seq,
-                    rec.recv_ts_ns,
-                    session_break=seq <= 1 and prev >= seq,
-                    invalidates=not resynced,
+                    tape.items[pos][1].recv_ts_ns,
+                    session_break=is_break,
+                    epoch=cur,
                 )
             )
-        last.update(tape.last)
-    return out
+        for key, last_seq in tape.last.items():
+            last[key] = (last_seq, epoch.get((key[0], key[1]), 0))
+            seen.add((key[0], key[1]))
+    return out, starts
 
 
 def _keyed(
-    idx: int, tape: LoadedTape, bounds: dict[tuple[int, int], list[_Boundary]]
-) -> Iterator[tuple[int, int, int, int, object]]:
+    idx: int,
+    tape: LoadedTape,
+    bounds: dict[tuple[int, int], list[_Boundary]],
+    start_epochs: dict[_PairKey, int],
+) -> Iterator[tuple[int, int, int, int, object, int]]:
+    """Yield ``(eff, file, pos, order, item | boundary, epoch)``; epoch tags the session."""
+    cur = dict(start_epochs)
     for pos, (eff, item) in enumerate(tape.items):
         for boundary in bounds.get((idx, pos), ()):
-            yield eff, idx, pos, 0, boundary
-        yield eff, idx, pos, 1, item
+            if boundary.session_break:
+                cur[(boundary.venue, boundary.trading_pair)] = boundary.epoch
+            yield eff, idx, pos, 0, boundary, boundary.epoch
+        yield eff, idx, pos, 1, item, cur.get((item.venue, item.trading_pair), 0)
 
 
 class _Replayer:
@@ -224,6 +282,11 @@ class _Replayer:
         self.stats = stats
         self.valid: set[tuple[str, str]] = set()
         self.seen_snapshot: set[tuple[str, str]] = set()
+        self.epoch: dict[tuple[str, str], int] = {}
+
+    def _stale(self, venue: str, pair: str, epoch: int) -> bool:
+        """True once a newer session epoch has started for the pair."""
+        return epoch < self.epoch.get((venue, pair), 0)
 
     def _invalidate(
         self, g: TapeGap | _Boundary, eff: int, *, force: bool = False
@@ -235,8 +298,10 @@ class _Replayer:
             return [_book_reset_event(g, max(eff, g.recv_ts_ns))]
         return []
 
-    def gap(self, gap: TapeGap, eff: int) -> list[ReplayEvent]:
+    def gap(self, gap: TapeGap, eff: int, epoch: int) -> list[ReplayEvent]:
         self._count_gap(gap)
+        if self._stale(gap.venue, gap.trading_pair, epoch):
+            return []
         return self._invalidate(gap, eff)
 
     def _count_gap(self, gap: TapeGap) -> None:
@@ -259,15 +324,21 @@ class _Replayer:
                     b.recv_ts_ns,
                 )
             )
-        if not b.invalidates:
+        if self._stale(b.venue, b.trading_pair, b.epoch):
             return []
+        if not b.session_break:
+            return self._invalidate(b, eff)
         # A restart on ANY stream (e.g. a trade before the first fresh quote) drops the
         # previous session's book, including quote-built L1 depth, until a fresh snapshot/quote.
-        return self._invalidate(b, eff, force=b.session_break)
+        self.epoch[(b.venue, b.trading_pair)] = b.epoch
+        return self._invalidate(b, eff, force=True)
 
-    def record(self, item: TapeRecord, eff: int) -> list[ReplayEvent]:
+    def record(self, item: TapeRecord, eff: int, epoch: int) -> list[ReplayEvent]:
         key = (item.venue, item.trading_pair)
         stats = self.stats
+        if self._stale(item.venue, item.trading_pair, epoch):
+            stats.stale_records_dropped += 1
+            return []
         if isinstance(item, BookSnapshotRecord):
             self.valid.add(key)
             self.seen_snapshot.add(key)
@@ -316,15 +387,17 @@ def replay_events(
     files ordered by header ``created_ts_ns`` (see ``ReplayDataSource.add_tape``).
     """
     replayer = _Replayer(stats if stats is not None else TapeReplayStats())
-    bounds = _boundaries(tapes)
-    merged = heapq.merge(*(_keyed(i, t, bounds) for i, t in enumerate(tapes)), key=lambda x: x[:4])
-    for eff, _, _, _, item in merged:
+    bounds, starts = _boundaries(tapes)
+    merged = heapq.merge(
+        *(_keyed(i, t, bounds, starts[i]) for i, t in enumerate(tapes)), key=lambda x: x[:4]
+    )
+    for eff, _, _, _, item, epoch in merged:
         if isinstance(item, _Boundary):
             yield from replayer.boundary(item, eff)
         elif isinstance(item, TapeGap):
-            yield from replayer.gap(item, eff)
+            yield from replayer.gap(item, eff, epoch)
         else:
-            yield from replayer.record(cast("TapeRecord", item), eff)
+            yield from replayer.record(cast("TapeRecord", item), eff, epoch)
 
 
 def iter_tape_events(

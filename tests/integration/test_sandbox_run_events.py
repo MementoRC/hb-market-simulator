@@ -48,7 +48,7 @@ def _write_tape(path: Path, trade_ns: list[int]) -> Path:
                     venue="v",
                     trading_pair=PAIR,
                     recv_ts_ns=ns,
-                    seq=i - 1,
+                    seq=i,
                     price=Decimal("48000"),
                     size=Decimal("1"),
                     side=DtpTradeType.SELL,
@@ -256,7 +256,7 @@ class TestRunEventsNoLookAhead:
                     venue="v",
                     trading_pair=PAIR,
                     recv_ts_ns=BASE_NS + 10 * MS,
-                    seq=0,
+                    seq=1,
                     price=Decimal("48000"),
                     size=Decimal("1"),
                     side=DtpTradeType.SELL,
@@ -269,7 +269,7 @@ class TestRunEventsNoLookAhead:
 
         engine.run_events(lambda e, c: seen.append(e.data.get("trade_id", "snapshot")))
 
-        # b.tape restarts seq at 0: a session break emits an empty-book reset (a "snapshot")
+        # b.tape restarts seq at 1: a session break emits an empty-book reset (a "snapshot")
         assert seen == ["snapshot", "t1", "snapshot", "later"]
 
     def test_limit_order_fills_by_trade_through_on_quote_built_book(self, tmp_path):

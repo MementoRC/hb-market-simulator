@@ -115,7 +115,8 @@ class TestEffectiveMergeTime:
 class TestContinuationFile:
     def test_book_validity_persists_across_add_tape_calls(self, tmp_path):
         a = _write(tmp_path / "a.tape", [_snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)])])
-        b = _write(tmp_path / "b.tape", [_delta(BASE_NS + 2 * MS, 1, bids=[(100, 7)])])
+        # seq 1 would be a session restart (a pair's first record seq 1 after history)
+        b = _write(tmp_path / "b.tape", [_delta(BASE_NS + 2 * MS, 2, bids=[(100, 7)])])
         source = ReplayDataSource()
         source.add_tape(a)
         stats = source.add_tape(b)

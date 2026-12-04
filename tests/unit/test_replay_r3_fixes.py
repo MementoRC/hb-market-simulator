@@ -95,16 +95,16 @@ class TestPerFileGapDetection:
         a = _write(
             tmp_path / "a.tape",
             [
-                _snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)]),
-                _delta(BASE_NS + 2 * MS, 0, bids=[(100, 6)]),
-                _delta(BASE_NS + 3 * MS, 1, bids=[(100, 7)]),
+                _snap(BASE_NS + MS, 1, [(100, 5)], [(101, 4)]),
+                _delta(BASE_NS + 2 * MS, 1, bids=[(100, 6)]),
+                _delta(BASE_NS + 3 * MS, 2, bids=[(100, 7)]),
             ],
         )
         b = _write(
             tmp_path / "b.tape",
             [
-                _snap(BASE_NS + 10 * MS, 0, [(90, 1)], [(91, 2)]),
-                _delta(BASE_NS + 11 * MS, 0, bids=[(90, 3)]),
+                _snap(BASE_NS + 10 * MS, 1, [(90, 1)], [(91, 2)]),
+                _delta(BASE_NS + 11 * MS, 1, bids=[(90, 3)]),
             ],
         )
         source = ReplayDataSource()
@@ -276,11 +276,11 @@ class TestSessionBreakClearsQuoteBook:
     def test_restart_trade_before_first_quote_sees_empty_book(self, tmp_path):
         a = _write(
             tmp_path / "a.tape",
-            [_quote(BASE_NS + MS, 0), _trade(BASE_NS + 2 * MS, 0), _trade(BASE_NS + 3 * MS, 1)],
+            [_quote(BASE_NS + MS, 1), _trade(BASE_NS + 2 * MS, 1), _trade(BASE_NS + 3 * MS, 2)],
         )
         b = _write(
             tmp_path / "b.tape",
-            [_trade(BASE_NS + 10 * MS, 1, "b1"), _quote(BASE_NS + 11 * MS, 0, (90, 1), (91, 2))],
+            [_trade(BASE_NS + 10 * MS, 1, "b1"), _quote(BASE_NS + 11 * MS, 1, (90, 1), (91, 2))],
         )
         source = ReplayDataSource()
         source.add_tape(a)
@@ -296,10 +296,10 @@ class TestSessionBreakClearsQuoteBook:
         assert book.get_depth(TradeType.BUY, 10) == [(D(90), D(1))]
 
     def test_restart_with_fresh_quote_first_keeps_quote(self, tmp_path):
-        a = _write(tmp_path / "a.tape", [_quote(BASE_NS + MS, 0), _trade(BASE_NS + 2 * MS, 1)])
+        a = _write(tmp_path / "a.tape", [_quote(BASE_NS + MS, 1), _trade(BASE_NS + 2 * MS, 1)])
         b = _write(
             tmp_path / "b.tape",
-            [_quote(BASE_NS + 10 * MS, 0, (90, 1), (91, 2)), _trade(BASE_NS + 11 * MS, 1, "b1")],
+            [_quote(BASE_NS + 10 * MS, 1, (90, 1), (91, 2)), _trade(BASE_NS + 11 * MS, 1, "b1")],
         )
         source = ReplayDataSource()
         source.add_tape(a)

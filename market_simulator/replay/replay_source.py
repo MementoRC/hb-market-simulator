@@ -25,8 +25,6 @@ from market_simulator.replay.tape_adapter import (
 )
 from market_simulator.simulator.order_book import SimulatedOrderBook
 
-_BOOK_TYPES = (ReplayEventType.ORDER_BOOK_SNAPSHOT, ReplayEventType.ORDER_BOOK_DIFF)
-
 
 class ReplayDataSource:
     """Merges multiple data streams into a single time-ordered event stream.
@@ -173,10 +171,13 @@ class ReplayDataSource:
         Cross-file continuity: files are ordered by header ``created_ts_ns`` (ties:
         registration order). For each ``(venue, pair, kind)`` stream the next file's first seq is
         compared with the previous file's last seq: ``prev + 1`` is continuous (no event);
-        a first seq of 0/1 that does not continue the stream is a recorder restart, counted in
-        ``stats.session_breaks``; anything else is a cross-file gap (``gap_kind ==
-        "seq_cross_file"``, counted in ``stats.gaps``). Both invalidate (reset) the book on
-        book streams only; quote and trade streams need no reset.
+        a first seq of 1 that does not continue the stream is a recorder restart (session
+        break, counted in ``stats.session_breaks``; for a pair's first record in a file, any
+        prior history of the pair qualifies); anything else, including 0, is a cross-file gap
+        (``gap_kind == "seq_cross_file"``, counted in ``stats.gaps``). A break resets the
+        pair's book before the triggering record and starts a new session epoch: records of
+        an older epoch (overlapping files) are dropped (``stats.stale_records_dropped``). A
+        gap resets the book on book streams only.
 
         The returned stats are cumulative over all registered files and are a fresh object
         each call (earlier ones are stale).
@@ -188,9 +189,11 @@ class ReplayDataSource:
         tapes = [*self._tapes, *(load_tape(p) for p in paths)]
         stats = TapeReplayStats()
         tape_events = list(replay_events(tapes, stats))
-        tape_book_pairs = {e.trading_pair for e in tape_events if e.event_type in _BOOK_TYPES}
+        # Pairs come from every record in the tapes, not just materialised events: a delta-only
+        # pair whose deltas are all dropped still has tape data.
+        tape_book_pairs = {p for t in tapes for p in t.book_pairs}
         self._check_no_mix(tape_book_pairs & self._plain_book_pairs)
-        tape_pairs = {e.trading_pair for e in tape_events}
+        tape_pairs = {p for t in tapes for p in t.pairs}
         self._check_no_trade_mix(tape_pairs & self._plain_trade_pairs)
         self._tape_pairs = tape_pairs
         self._events = [e for e in self._events if e.ts_ns is None]
