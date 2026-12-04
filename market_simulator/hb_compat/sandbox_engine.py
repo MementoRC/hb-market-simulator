@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -23,7 +23,7 @@ import numpy as np
 
 from market_simulator.connector.core import SimulatedConnectorCore
 from market_simulator.core.clock import SimulatedClock
-from market_simulator.replay.data_types import ReplayEvent, event_time_ns
+from market_simulator.replay.data_types import ReplayEvent, ReplayEventType, event_time_ns
 from market_simulator.replay.replay_source import ReplayDataSource, apply_replay_event
 from market_simulator.replay.tape_adapter import TapeReplayStats
 from market_simulator.simulator.exchange import SimulatedExchangeConfig
@@ -31,6 +31,14 @@ from market_simulator.simulator.fee_model import FeeModel, FlatFeeModel
 from market_simulator.simulator.matching_engine import LimitOrderEngine, MatchingEngine
 
 logger = logging.getLogger(__name__)
+
+_BOOK_EVENT_TYPES = (ReplayEventType.ORDER_BOOK_SNAPSHOT, ReplayEventType.ORDER_BOOK_DIFF)
+
+
+def _tag_events(idx: int, events: Iterable[ReplayEvent]) -> Iterator[tuple[int, int, ReplayEvent]]:
+    """Tag each event with (event ns, stream index); binds ``idx`` per stream."""
+    for event in events:
+        yield event_time_ns(event), idx, event
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +123,8 @@ class SandboxEngine:
 
     def __init__(self, config: SandboxConfig) -> None:
         self._config = config
+        # An explicitly configured window is never overwritten by data-derived inference.
+        self._explicit_window = not (config.start_timestamp == 0 and config.end_timestamp == 0)
         self._clock = SimulatedClock(
             start_time=config.start_timestamp,
             tick_size=config.tick_interval,
@@ -163,32 +173,36 @@ class SandboxEngine:
         if exchange_name not in self._connectors:
             raise ValueError(f"Unknown exchange: {exchange_name}")
         self._replay_sources[exchange_name] = source
-
-        # Auto-detect time range if not configured
-        if self._config.start_timestamp == 0 and self._config.end_timestamp == 0:
-            time_range = source.time_range
-            if time_range:
-                self._config.start_timestamp = time_range[0]
-                self._config.end_timestamp = time_range[1]
-                self._clock.reset(start_time=time_range[0])
+        self._refresh_inferred_window()
 
     def add_tape(self, exchange_name: str, *paths: str | Path) -> TapeReplayStats:
         """Add hb-tape file(s) for an exchange (merged by recv_ts_ns); returns gap stats.
 
-        Like add_replay_data, auto-sets the start/end time (and clock) from the data when
-        the config does not specify a time range.
+        Like add_replay_data, infers the start/end time (and clock) as the union over all
+        added data when the config does not specify a time range.
         """
         if exchange_name not in self._connectors:
             raise ValueError(f"Unknown exchange: {exchange_name}")
         source = self._replay_sources.setdefault(exchange_name, ReplayDataSource())
         stats = source.add_tape(*paths)
-        time_range = source.time_range
-        if self._config.start_timestamp == 0 and self._config.end_timestamp == 0 and time_range:
-            self._config.start_timestamp, self._config.end_timestamp = time_range
-            # Seed the clock with the exact first-event ns (float seconds would round it).
-            self._clock.reset()
-            self._clock.set_time_ns(event_time_ns(next(source.events())))
+        self._refresh_inferred_window()
         return stats
+
+    def _refresh_inferred_window(self) -> None:
+        """Recompute start/end/clock as the union over all sources (explicit config wins)."""
+        if self._explicit_window:
+            return
+        ranges = [r for r in (s.time_range for s in self._replay_sources.values()) if r]
+        if not ranges:
+            return
+        self._config.start_timestamp = min(r[0] for r in ranges)
+        self._config.end_timestamp = max(r[1] for r in ranges)
+        # Seed the clock with the exact first-event ns (float seconds would round it).
+        first_ns = min(
+            event_time_ns(next(s.events())) for s in self._replay_sources.values() if s.time_range
+        )
+        self._clock.reset()
+        self._clock.set_time_ns(first_ns)
 
     # -------------------------------------------------------------------
     # Initialization
@@ -274,7 +288,14 @@ class SandboxEngine:
         fill from the record that was visible when it was placed. Records with equal
         ``recv_ts_ns`` each get their own callback and follow the same rule.
 
-        Records with event time below ``start_timestamp`` are skipped and iteration stops
+        Order types: LIMIT orders follow the strictly-later rule above. MARKET orders are
+        matched by the exchange synchronously at placement, so a market order placed in
+        callback i executes immediately against the book as of record i (a zero-latency
+        taker using only data already seen; it never uses later records).
+
+        Records with event time below ``start_timestamp`` are not stepped: book snapshots,
+        diffs and resets among them are still applied silently (no trades, ticks or
+        callbacks) so the book is correct at the first in-window record. Iteration stops
         after ``end_timestamp`` (no error is raised).
 
         ``ticks_processed`` in the result is the number of records stepped.
@@ -286,25 +307,27 @@ class SandboxEngine:
         # ones are skipped and later ones end the run. The clock is seeded from the first
         # in-window record (reset first so a rounded float start can never be "ahead").
         self._clock.reset()
-        streams = [
-            (name, self._connectors[name], source.events(start_time=start, end_time=end))
-            for name, source in self._replay_sources.items()
-        ]
+        connectors = [self._connectors[name] for name in self._replay_sources]
         merged = heapq.merge(
             *(
-                ((event_time_ns(e), idx, e) for e in events)
-                for idx, (_, _, events) in enumerate(streams)
+                _tag_events(idx, source.events(end_time=end))
+                for idx, source in enumerate(self._replay_sources.values())
             ),
             key=lambda t: (t[0], t[1]),
         )
         count = 0
         for ns, idx, event in merged:
-            connector = streams[idx][1]
-            self._clock.set_time_ns(ns)
+            connector = connectors[idx]
             order_books = {
                 pair: connector.sim_exchange.get_order_book(pair)
                 for pair in connector.trading_pairs
             }
+            if event.timestamp < start:
+                # Warm-up: rebuild book state silently (no trades, ticks or callbacks).
+                if event.event_type in _BOOK_EVENT_TYPES:
+                    apply_replay_event(event, order_books)
+                continue
+            self._clock.set_time_ns(ns)
             apply_replay_event(event, order_books, on_trade=connector.sim_exchange.process_trade)
             self._events_replayed += 1
             for conn in self._connectors.values():

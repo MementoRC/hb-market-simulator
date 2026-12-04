@@ -17,7 +17,11 @@ from market_simulator.replay.data_types import (
     ReplayEventType,
     event_time_ns,
 )
-from market_simulator.replay.tape_adapter import TapeReplayStats, iter_tape_events
+from market_simulator.replay.tape_adapter import (
+    TapeAdapterState,
+    TapeReplayStats,
+    iter_tape_events,
+)
 from market_simulator.simulator.order_book import SimulatedOrderBook
 
 
@@ -37,6 +41,7 @@ class ReplayDataSource:
     def __init__(self) -> None:
         self._events: list[ReplayEvent] = []
         self._sorted = False
+        self._tape_state = TapeAdapterState()
 
     def add_trades(self, trades: list[dict]) -> None:
         """Add trade records to the replay stream.
@@ -140,29 +145,33 @@ class ReplayDataSource:
     def add_tape(self, *paths: str | Path) -> TapeReplayStats:
         """Add one or more hb-tape files (merged by recv_ts_ns) to the replay stream.
 
-        Returns the gap/resync statistics, filled in as the tapes are read.
+        Returns the gap/resync statistics, filled in as the tapes are read. Book validity
+        (per venue and pair) persists across calls on the same source, so a continuation
+        file's leading deltas are kept. Sequence gaps (and late records) are detected only
+        among files passed in ONE call; a gap between separately added files is not seen.
         """
         stats = TapeReplayStats()
-        self._events.extend(iter_tape_events(*paths, stats=stats))
+        self._events.extend(iter_tape_events(*paths, stats=stats, state=self._tape_state))
         self._sorted = False
         return stats
 
-    def _sort(self) -> None:
-        """Sort by (event_ns, rank, insertion order).
+    @staticmethod
+    def _sort_key(e: ReplayEvent) -> tuple[int, int, float, int]:
+        """(event_ns, is_float_only, raw timestamp, type rank).
 
-        Tape events (``ts_ns`` set) have rank 0, so they keep their exact tape order among
-        themselves (insertion order = merge order) and precede float-only events at the same
-        ns. Float-only events rank by ``event_type.value``, matching the historical
-        (timestamp, type) order. ``list.sort`` is stable, so ties keep insertion order.
+        Tape events (``ts_ns`` set) sort first at an ns and keep their exact merge order
+        (insertion order; the effective merge time is already monotonic). Float-only events
+        order by raw float timestamp inside one rounded ns; event type only breaks exact ties.
         """
+        if e.ts_ns is not None:
+            return (e.ts_ns, 0, 0.0, 0)
+        return (event_time_ns(e), 1, e.timestamp, e.event_type.value)
+
+    def _sort(self) -> None:
+        """Stable sort by ``_sort_key``; remaining ties keep insertion order."""
         if self._sorted:
             return
-        self._events.sort(
-            key=lambda e: (
-                event_time_ns(e),
-                0 if e.ts_ns is not None else e.event_type.value,
-            )
-        )
+        self._events.sort(key=self._sort_key)
         self._sorted = True
 
     def events(

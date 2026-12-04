@@ -128,15 +128,16 @@ def load_order_book_diffs_csv(path: Path, trading_pair: str = "") -> list[dict]:
 
     Returns list of dicts: {timestamp, trading_pair, bid_diffs: [...], ask_diffs: [...]}
     """
-    rows_by_ts: dict[float, dict] = {}
+    rows_by_ts: dict[tuple[float, str], dict] = {}
 
     with open(path, newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
             ts = float(row["timestamp"])
             pair = trading_pair or row.get("trading_pair", "")
-            if ts not in rows_by_ts:
-                rows_by_ts[ts] = {
+            group = (ts, pair)
+            if group not in rows_by_ts:
+                rows_by_ts[group] = {
                     "timestamp": ts,
                     "trading_pair": pair,
                     "bid_diffs": [],
@@ -144,7 +145,7 @@ def load_order_book_diffs_csv(path: Path, trading_pair: str = "") -> list[dict]:
                 }
             entry = (Decimal(row["price"]), Decimal(row["quantity"]))
             key = "bid_diffs" if _is_bid_side(row["side"]) else "ask_diffs"
-            rows_by_ts[ts][key].append(entry)
+            rows_by_ts[group][key].append(entry)
 
     return sorted(rows_by_ts.values(), key=lambda s: s["timestamp"])
 
@@ -160,12 +161,13 @@ def load_order_book_diffs_parquet(path: Path, trading_pair: str = "") -> list[di
         raise ImportError("pandas is required for Parquet support") from err
 
     df = pd.read_parquet(path)
-    rows_by_ts: dict[float, dict] = {}
+    rows_by_ts: dict[tuple[float, str], dict] = {}
     for _, row in df.iterrows():
         ts = float(row["timestamp"])
         pair = trading_pair or str(row.get("trading_pair", ""))
-        if ts not in rows_by_ts:
-            rows_by_ts[ts] = {
+        group = (ts, pair)
+        if group not in rows_by_ts:
+            rows_by_ts[group] = {
                 "timestamp": ts,
                 "trading_pair": pair,
                 "bid_diffs": [],
@@ -173,7 +175,7 @@ def load_order_book_diffs_parquet(path: Path, trading_pair: str = "") -> list[di
             }
         entry = (Decimal(str(row["price"])), Decimal(str(row["quantity"])))
         key = "bid_diffs" if _is_bid_side(str(row["side"])) else "ask_diffs"
-        rows_by_ts[ts][key].append(entry)
+        rows_by_ts[group][key].append(entry)
 
     return sorted(rows_by_ts.values(), key=lambda s: s["timestamp"])
 

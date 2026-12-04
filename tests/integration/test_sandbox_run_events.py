@@ -7,10 +7,18 @@ from pathlib import Path
 
 from data_type_primitives.common import TradeType as DtpTradeType
 from data_type_primitives.order_book import OrderBookEntry
-from data_type_primitives.tape import BookSnapshotRecord, TapeWriter, TradeRecord, ns_to_seconds
+from data_type_primitives.tape import (
+    BookDeltaRecord,
+    BookSnapshotRecord,
+    TapeWriter,
+    TradeRecord,
+    ns_to_seconds,
+)
 
 from market_simulator.core.types import OrderType as SimOrderType
+from market_simulator.core.types import TradeType
 from market_simulator.hb_compat.sandbox_engine import SandboxConfig, SandboxEngine
+from market_simulator.replay.replay_source import ReplayDataSource
 from market_simulator.simulator.exchange import SimulatedExchangeConfig
 from market_simulator.simulator.fee_model import ZeroFeeModel
 from market_simulator.simulator.matching_engine import TradeThroughFillEngine
@@ -134,6 +142,133 @@ class TestRunEventsNoLookAhead:
         assert rec.seen == ["t2", "t3"]
         assert rec.clock_ns == [ns[1], ns[2]]
         assert result.ticks_processed == 2
+
+    def test_market_order_fills_immediately_against_current_book(self, tmp_path):
+        """Pins option (b): MARKET orders execute at placement against already-seen data."""
+        engine = _engine(_write_tape(tmp_path / "t.tape", [BASE_NS + MS]))
+        seen: dict[str, tuple[Decimal, Decimal]] = {}
+
+        def on_event(event, connectors) -> None:
+            if "snapshot" in seen:
+                return
+            ex = connectors["sim_ex"].sim_exchange
+            oid = ex.buy(PAIR, Decimal("0.1"), SimOrderType.MARKET, Decimal("0"))
+            order = ex.get_in_flight_order(oid)
+            seen["snapshot"] = (order.filled_amount, order.filled_price)
+
+        engine.run_events(on_event)
+
+        assert seen["snapshot"] == (Decimal("0.1"), Decimal("50100"))
+
+    def test_window_starting_mid_stream_warms_up_book_silently(self, tmp_path):
+        path = tmp_path / "t.tape"
+        with TapeWriter(path) as writer:
+            writer.write(
+                BookSnapshotRecord(
+                    venue="v",
+                    trading_pair=PAIR,
+                    recv_ts_ns=BASE_NS,
+                    seq=0,
+                    bids=(OrderBookEntry(price=Decimal("100"), quantity=Decimal("5")),),
+                    asks=(OrderBookEntry(price=Decimal("101"), quantity=Decimal("5")),),
+                )
+            )
+            writer.write(
+                BookDeltaRecord(
+                    venue="v",
+                    trading_pair=PAIR,
+                    recv_ts_ns=BASE_NS + MS,
+                    seq=0,
+                    bids=(OrderBookEntry(price=Decimal("99"), quantity=Decimal("2")),),
+                    asks=(),
+                )
+            )
+            writer.write(
+                TradeRecord(
+                    venue="v",
+                    trading_pair=PAIR,
+                    recv_ts_ns=BASE_NS + 2 * MS,
+                    seq=0,
+                    price=Decimal("100"),
+                    size=Decimal("1"),
+                    side=DtpTradeType.SELL,
+                    trade_id="in-window",
+                )
+            )
+        engine = _engine(path, (ns_to_seconds(BASE_NS + 2 * MS), ns_to_seconds(BASE_NS + 3 * MS)))
+        depth: list = []
+        seen: list[str] = []
+
+        def on_event(event, connectors) -> None:
+            seen.append(event.data.get("trade_id", ""))
+            book = connectors["sim_ex"].sim_exchange.get_order_book(PAIR)
+            depth.append(book.get_depth(TradeType.BUY, 10))
+
+        result = engine.run_events(on_event)
+
+        assert seen == ["in-window"]
+        assert result.ticks_processed == 1
+        assert depth[0] == [(Decimal("100"), Decimal("5")), (Decimal("99"), Decimal("2"))]
+
+    def test_multi_exchange_events_route_to_their_own_exchange(self):
+        def _source(pair: str, bid: str) -> ReplayDataSource:
+            source = ReplayDataSource()
+            source.add_order_book_snapshots(
+                [
+                    {
+                        "timestamp": 1000.0,
+                        "trading_pair": pair,
+                        "bids": [(Decimal(bid), Decimal("1"))],
+                        "asks": [(Decimal(bid) + 1, Decimal("1"))],
+                    }
+                ]
+            )
+            return source
+
+        config = SandboxConfig(
+            exchanges=[
+                SimulatedExchangeConfig(
+                    name="sim_a", trading_pairs=["BTC-USDT"], initial_balances={"USDT": Decimal(1)}
+                ),
+                SimulatedExchangeConfig(
+                    name="sim_b", trading_pairs=["ETH-USDT"], initial_balances={"USDT": Decimal(1)}
+                ),
+            ],
+        )
+        engine = SandboxEngine(config)
+        engine.add_replay_data("sim_a", _source("BTC-USDT", "50000"))
+        engine.add_replay_data("sim_b", _source("ETH-USDT", "3000"))
+
+        engine.run_events()
+
+        book_a = engine.get_connector("sim_a").sim_exchange.get_order_book("BTC-USDT")
+        book_b = engine.get_connector("sim_b").sim_exchange.get_order_book("ETH-USDT")
+        assert book_a.best_bid == Decimal("50000")
+        assert book_b.best_bid == Decimal("3000")
+
+    def test_inferred_window_is_the_union_over_all_added_tapes(self, tmp_path):
+        first = _write_tape(tmp_path / "a.tape", [BASE_NS + MS])
+        later = tmp_path / "b.tape"
+        with TapeWriter(later) as writer:
+            writer.write(
+                TradeRecord(
+                    venue="v",
+                    trading_pair=PAIR,
+                    recv_ts_ns=BASE_NS + 10 * MS,
+                    seq=0,
+                    price=Decimal("48000"),
+                    size=Decimal("1"),
+                    side=DtpTradeType.SELL,
+                    trade_id="later",
+                )
+            )
+        engine = _engine(first)
+        engine.add_tape("sim_ex", later)
+        seen: list[str] = []
+
+        engine.run_events(lambda e, c: seen.append(e.data.get("trade_id", "snapshot")))
+
+        assert seen == ["snapshot", "t1", "later"]
 
     def test_order_placed_on_last_record_never_fills(self, tmp_path):
         engine, rec, result = _run(tmp_path, [BASE_NS + MS, BASE_NS + 2 * MS], place_on="t2")

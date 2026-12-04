@@ -56,7 +56,13 @@ class SimulatedClock:
         return self.current_time
 
     def set_time(self, timestamp: float) -> None:
-        """Jump to a specific timestamp (must be >= current)."""
+        """Jump to a specific timestamp (must be >= current).
+
+        Re-setting the float view of the current time is a no-op that keeps the exact stored
+        nanoseconds (the float round-trip is lossy).
+        """
+        if timestamp == self.current_time:
+            return
         self.set_time_ns(_seconds_to_ns(timestamp))
 
     def set_time_ns(self, ns: int) -> None:
