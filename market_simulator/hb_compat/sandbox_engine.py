@@ -23,7 +23,7 @@ import numpy as np
 
 from market_simulator.connector.core import SimulatedConnectorCore
 from market_simulator.core.clock import SimulatedClock
-from market_simulator.replay.data_types import ReplayEvent, ReplayEventType, event_time_ns
+from market_simulator.replay.data_types import ReplayEvent, event_time_ns
 from market_simulator.replay.replay_source import ReplayDataSource, apply_replay_event
 from market_simulator.replay.tape_adapter import TapeReplayStats
 from market_simulator.simulator.exchange import SimulatedExchangeConfig
@@ -31,8 +31,6 @@ from market_simulator.simulator.fee_model import FeeModel, FlatFeeModel
 from market_simulator.simulator.matching_engine import LimitOrderEngine, MatchingEngine
 
 logger = logging.getLogger(__name__)
-
-_BOOK_EVENT_TYPES = (ReplayEventType.ORDER_BOOK_SNAPSHOT, ReplayEventType.ORDER_BOOK_DIFF)
 
 
 def _tag_events(idx: int, events: Iterable[ReplayEvent]) -> Iterator[tuple[int, int, ReplayEvent]]:
@@ -201,8 +199,7 @@ class SandboxEngine:
         first_ns = min(
             event_time_ns(next(s.events())) for s in self._replay_sources.values() if s.time_range
         )
-        self._clock.reset()
-        self._clock.set_time_ns(first_ns)
+        self._clock.reset(start_ns=first_ns)
 
     # -------------------------------------------------------------------
     # Initialization
@@ -288,15 +285,18 @@ class SandboxEngine:
         fill from the record that was visible when it was placed. Records with equal
         ``recv_ts_ns`` each get their own callback and follow the same rule.
 
-        Order types: LIMIT orders follow the strictly-later rule above. MARKET orders are
-        matched by the exchange synchronously at placement, so a market order placed in
-        callback i executes immediately against the book as of record i (a zero-latency
-        taker using only data already seen; it never uses later records).
+        Order types: LIMIT orders follow the strictly-later rule above. A MARKET order is
+        matched once, synchronously at placement, against the book as of record i (a
+        zero-latency taker using only data already seen), at the best price. If that side of
+        the book is empty (e.g. after a gap reset) nothing fills and the order is NOT
+        cancelled: it stays open and is retried by every later record's tick, so it can
+        fill against a later snapshot.
 
-        Records with event time below ``start_timestamp`` are not stepped: book snapshots,
-        diffs and resets among them are still applied silently (no trades, ticks or
-        callbacks) so the book is correct at the first in-window record. Iteration stops
-        after ``end_timestamp`` (no error is raised).
+        Records with event time below ``start_timestamp`` are not stepped. First ALL
+        sources are warmed up (every pre-window record, in global order): snapshots, diffs,
+        resets AND trades are applied to the book state (trades consume depth in float-only
+        replay), with no exchange matching, ticks or callbacks. Then the in-window records
+        are stepped. Iteration stops after ``end_timestamp`` (no error is raised).
 
         ``ticks_processed`` in the result is the number of records stepped.
         """
@@ -304,8 +304,8 @@ class SandboxEngine:
         start = self._config.start_timestamp
         end = self._config.end_timestamp
         # Like run(): only records inside [start_timestamp, end_timestamp] are stepped; earlier
-        # ones are skipped and later ones end the run. The clock is seeded from the first
-        # in-window record (reset first so a rounded float start can never be "ahead").
+        # ones are warmed up (book state only) and later ones end the run. The clock is seeded
+        # from the first in-window record (reset directly to its exact ns).
         self._clock.reset()
         connectors = [self._connectors[name] for name in self._replay_sources]
         merged = heapq.merge(
@@ -315,19 +315,33 @@ class SandboxEngine:
             ),
             key=lambda t: (t[0], t[1]),
         )
-        count = 0
-        for ns, idx, event in merged:
+        warm_up: list[tuple[int, int, ReplayEvent]] = []
+        in_window: list[tuple[int, int, ReplayEvent]] = []
+        for item in merged:
+            (warm_up if item[2].timestamp < start else in_window).append(item)
+
+        def books_of(idx: int) -> dict:
             connector = connectors[idx]
-            order_books = {
+            return {
                 pair: connector.sim_exchange.get_order_book(pair)
                 for pair in connector.trading_pairs
             }
-            if event.timestamp < start:
-                # Warm-up: rebuild book state silently (no trades, ticks or callbacks).
-                if event.event_type in _BOOK_EVENT_TYPES:
-                    apply_replay_event(event, order_books)
-                continue
-            self._clock.set_time_ns(ns)
+
+        # Phase 1: warm up ALL sources (global order) before stepping any in-window event.
+        # Pre-window trades update book state too (consuming depth in float-only replay) but
+        # trigger no exchange matching, ticks or callbacks.
+        for _, idx, event in warm_up:
+            apply_replay_event(event, books_of(idx))
+
+        # Phase 2: step the in-window events.
+        count = 0
+        for ns, idx, event in in_window:
+            connector = connectors[idx]
+            order_books = books_of(idx)
+            if count == 0:
+                self._clock.reset(start_ns=ns)  # exact first ns, even if negative
+            else:
+                self._clock.set_time_ns(ns)
             apply_replay_event(event, order_books, on_trade=connector.sim_exchange.process_trade)
             self._events_replayed += 1
             for conn in self._connectors.values():

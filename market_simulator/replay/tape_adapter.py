@@ -60,14 +60,6 @@ def _levels(levels: tuple) -> list[tuple[Decimal, Decimal]]:
     return [(entry.price, entry.quantity) for entry in levels]
 
 
-@dataclass
-class TapeAdapterState:
-    """Per-(venue, pair) book validity, persistable across ``iter_tape_events`` calls."""
-
-    valid_books: set[tuple[str, str]] = field(default_factory=set)
-    seen_snapshot: set[tuple[str, str]] = field(default_factory=set)
-
-
 def _common(record: BookSnapshotRecord | BookDeltaRecord | TradeRecord, eff_ns: int) -> dict:
     """Payload shared by all events; ``timestamp`` is the effective merge time.
 
@@ -125,23 +117,20 @@ def _book_reset_event(gap: TapeGap, eff_ns: int) -> ReplayEvent:
 def iter_tape_events(
     *paths: str | Path,
     stats: TapeReplayStats | None = None,
-    state: TapeAdapterState | None = None,
 ) -> Iterator[ReplayEvent]:
     """Yield ReplayEvents from one or more tapes, merged by ``recv_ts_ns``.
 
-    ``stats`` (if given) is updated as the iterator is consumed. ``state`` carries book
-    validity across calls (continuation files); sequence gaps are still only detected
-    among the files passed to a single call.
+    ``stats`` (if given) is updated as the iterator is consumed. Sequence gaps and book
+    validity are computed over the merged stream of all given files.
 
     Event time (``ts_ns`` / ``timestamp``) is the effective merge time: the running max of
     ``recv_ts_ns`` over the merged stream, so a late record is never replayed before
     records that were already yielded. The raw time stays in ``data["recv_ts_ns"]``.
     """
     stats = stats if stats is not None else TapeReplayStats()
-    state = state if state is not None else TapeAdapterState()
-    valid_books = state.valid_books
-    seen_snapshot = state.seen_snapshot
-    eff_ns = 0
+    valid_books: set[tuple[str, str]] = set()
+    seen_snapshot: set[tuple[str, str]] = set()
+    eff_ns: int | None = None  # high-water mark of recv_ts_ns; first record seeds it
 
     for item in merge_tapes(*paths, emit_gaps=True):
         if isinstance(item, TapeGap):
@@ -152,10 +141,12 @@ def iter_tape_events(
             if item.record_kind in _BOOK_KINDS and gap_key in valid_books:
                 valid_books.discard(gap_key)
                 stats.book_resets += 1
-                yield _book_reset_event(item, max(eff_ns, item.recv_ts_ns))
+                yield _book_reset_event(
+                    item, item.recv_ts_ns if eff_ns is None else max(eff_ns, item.recv_ts_ns)
+                )
             continue
 
-        eff_ns = max(eff_ns, item.recv_ts_ns)
+        eff_ns = item.recv_ts_ns if eff_ns is None else max(eff_ns, item.recv_ts_ns)
         key = (item.venue, item.trading_pair)
         if isinstance(item, BookSnapshotRecord):
             valid_books.add(key)

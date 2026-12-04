@@ -17,12 +17,10 @@ from market_simulator.replay.data_types import (
     ReplayEventType,
     event_time_ns,
 )
-from market_simulator.replay.tape_adapter import (
-    TapeAdapterState,
-    TapeReplayStats,
-    iter_tape_events,
-)
+from market_simulator.replay.tape_adapter import TapeReplayStats, iter_tape_events
 from market_simulator.simulator.order_book import SimulatedOrderBook
+
+_BOOK_TYPES = (ReplayEventType.ORDER_BOOK_SNAPSHOT, ReplayEventType.ORDER_BOOK_DIFF)
 
 
 class ReplayDataSource:
@@ -41,7 +39,9 @@ class ReplayDataSource:
     def __init__(self) -> None:
         self._events: list[ReplayEvent] = []
         self._sorted = False
-        self._tape_state = TapeAdapterState()
+        self._tape_paths: list[str | Path] = []
+        self._tape_book_pairs: set[str] = set()
+        self._plain_book_pairs: set[str] = set()
 
     def add_trades(self, trades: list[dict]) -> None:
         """Add trade records to the replay stream.
@@ -73,6 +73,8 @@ class ReplayDataSource:
         If generate_order_book=True, synthetic order book snapshots are
         generated from each candle's close price with the given spread and depth.
         """
+        if generate_order_book:
+            self._register_plain_book_pairs({c["trading_pair"] for c in candles})
         for c in candles:
             self._events.append(
                 ReplayEvent(
@@ -114,6 +116,7 @@ class ReplayDataSource:
 
         Each dict must have: timestamp, trading_pair, bids, asks
         """
+        self._register_plain_book_pairs({s["trading_pair"] for s in snapshots})
         for s in snapshots:
             self._events.append(
                 ReplayEvent(
@@ -131,6 +134,7 @@ class ReplayDataSource:
         Each dict must have: timestamp, trading_pair, bid_diffs, ask_diffs as
         lists of (price, absolute quantity); quantity 0 removes the level.
         """
+        self._register_plain_book_pairs({d["trading_pair"] for d in diffs})
         for d in diffs:
             self._events.append(
                 ReplayEvent(
@@ -143,17 +147,40 @@ class ReplayDataSource:
         self._sorted = False
 
     def add_tape(self, *paths: str | Path) -> TapeReplayStats:
-        """Add one or more hb-tape files (merged by recv_ts_ns) to the replay stream.
+        """Register hb-tape files (merged by recv_ts_ns) with the replay stream.
 
-        Returns the gap/resync statistics, filled in as the tapes are read. Book validity
-        (per venue and pair) persists across calls on the same source, so a continuation
-        file's leading deltas are kept. Sequence gaps (and late records) are detected only
-        among files passed in ONE call; a gap between separately added files is not seen.
+        All tape paths registered on this source (this call and earlier ones) are merged
+        TOGETHER through one ``merge_tapes``, so sequence gaps, late records and book
+        validity are computed over the merged stream, not per call. For simplicity the
+        tapes are re-materialized eagerly on every call; the returned stats are cumulative
+        over all registered paths and are a fresh object each call (earlier ones are stale).
+
+        A trading pair that has tape book data cannot also have non-tape snapshots/diffs
+        (in either order of adding): ``ValueError``.
         """
+        all_paths = [*self._tape_paths, *paths]
         stats = TapeReplayStats()
-        self._events.extend(iter_tape_events(*paths, stats=stats, state=self._tape_state))
+        tape_events = list(iter_tape_events(*all_paths, stats=stats))
+        tape_book_pairs = {e.trading_pair for e in tape_events if e.event_type in _BOOK_TYPES}
+        self._check_no_mix(tape_book_pairs & self._plain_book_pairs)
+        self._events = [e for e in self._events if e.ts_ns is None]
+        self._events.extend(tape_events)
+        self._tape_paths = all_paths
+        self._tape_book_pairs = tape_book_pairs
         self._sorted = False
         return stats
+
+    @staticmethod
+    def _check_no_mix(pairs: set[str]) -> None:
+        if pairs:
+            raise ValueError(
+                f"Mixing tape book data and non-tape snapshots/diffs for the same trading "
+                f"pair is unsupported: {sorted(pairs)}"
+            )
+
+    def _register_plain_book_pairs(self, pairs: set[str]) -> None:
+        self._check_no_mix(pairs & self._tape_book_pairs)
+        self._plain_book_pairs |= pairs
 
     @staticmethod
     def _sort_key(e: ReplayEvent) -> tuple[int, int, float, int]:

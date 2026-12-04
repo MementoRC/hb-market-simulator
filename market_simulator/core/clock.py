@@ -71,7 +71,7 @@ class SimulatedClock:
             raise ValueError(f"Cannot set clock backwards: {ns} ns < {self._time_ns} ns")
         self._time_ns = ns
 
-    def reset(self, start_time: float = 0.0) -> None:
-        """Reset the clock to initial state."""
-        self._time_ns = _seconds_to_ns(start_time)
+    def reset(self, start_time: float = 0.0, start_ns: int | None = None) -> None:
+        """Reset the clock to initial state (``start_ns``, if given, wins over ``start_time``)."""
+        self._time_ns = _seconds_to_ns(start_time) if start_ns is None else start_ns
         self._tick_count = 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from data_type_primitives.common import TradeType as DtpTradeType
 from data_type_primitives.order_book import OrderBookEntry
 from data_type_primitives.tape import (
@@ -125,6 +126,68 @@ class TestContinuationFile:
         for event in source.events():
             apply_replay_event(event, {PAIR: book})
         assert book.get_depth(TradeType.BUY, 10) == [(D(100), D(7))]
+
+
+class TestMergedTapes:
+    def test_overlapping_files_are_validated_over_the_merged_stream(self, tmp_path):
+        # A's delta is replayed after B's snapshot, so it must be kept (and applied).
+        a = _write(tmp_path / "a.tape", [_delta(BASE_NS + 3 * MS, 0, bids=[(100, 7)])])
+        b = _write(tmp_path / "b.tape", [_snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)])])
+        source = ReplayDataSource()
+        source.add_tape(a)
+        stats = source.add_tape(b)
+
+        assert stats.deltas == 1 and stats.deltas_dropped == 0
+        book = SimulatedOrderBook(PAIR)
+        for event in source.events():
+            apply_replay_event(event, {PAIR: book})
+        assert book.get_depth(TradeType.BUY, 10) == [(D(100), D(7))]
+        assert source.event_count == 2  # re-registering does not duplicate tape events
+
+    def test_seq_gap_across_files_is_detected(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)]), _delta(BASE_NS + 2 * MS, 0)],
+        )
+        # delta seq 1 is missing between the files
+        b = _write(tmp_path / "b.tape", [_delta(BASE_NS + 4 * MS, 2, bids=[(100, 9)])])
+        source = ReplayDataSource()
+        source.add_tape(a)
+        stats = source.add_tape(b)
+
+        assert stats.gaps_total >= 1
+        assert stats.book_resets == 1
+
+
+class TestMixedTapeAndNonTapeBooks:
+    def _tape(self, tmp_path):
+        return _write(tmp_path / "t.tape", [_snap(BASE_NS + MS, 0, [(100, 5)], [(101, 4)])])
+
+    def test_tape_then_plain_snapshot_raises(self, tmp_path):
+        source = ReplayDataSource()
+        source.add_tape(self._tape(tmp_path))
+        with pytest.raises(ValueError, match="Mixing tape"):
+            source.add_order_book_snapshots(
+                [{"timestamp": 1.0, "trading_pair": PAIR, "bids": [], "asks": []}]
+            )
+
+    def test_plain_diff_then_tape_raises(self, tmp_path):
+        source = ReplayDataSource()
+        source.add_order_book_diffs(
+            [{"timestamp": 1.0, "trading_pair": PAIR, "bid_diffs": [], "ask_diffs": []}]
+        )
+        with pytest.raises(ValueError, match="Mixing tape"):
+            source.add_tape(self._tape(tmp_path))
+        assert source.event_count == 1  # failed add did not register the tape
+
+
+class TestHighWaterMarkNegative:
+    def test_negative_recv_ts_is_not_clamped_to_epoch(self, tmp_path):
+        path = _write(tmp_path / "t.tape", [_trade(-5 * MS, 0, "neg")])
+        source = ReplayDataSource()
+        source.add_tape(path)
+        (event,) = source.events()
+        assert event.ts_ns == -5 * MS
 
 
 class TestFloatTimestampOrdering:
