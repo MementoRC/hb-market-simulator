@@ -1,9 +1,13 @@
 """Adapter from hb-tape recordings (data_type_primitives.tape) to ReplayEvent streams.
 
-Ordering: events are yielded in ``merge_tapes`` order, i.e. by ``recv_ts_ns`` and then, for
-equal ns, source order and file line order. ``seq`` is assigned per
+Ordering: each file is mapped once (``load_tape``, per-file gap detection, per-file running
+max of ``recv_ts_ns``) and the cached per-file streams are merged by effective ts, then file
+registration order, then position in file. ``seq`` is assigned per
 ``(venue, trading_pair, kind)`` stream, so it is NOT comparable across kinds and events must
 never be re-sorted across kinds by ``seq``; it is carried only for diagnostics.
+
+Quotes (L1) become one-level-per-side ORDER_BOOK_SNAPSHOT events (``data["source"] ==
+"quote"``) and count as snapshots for validity.
 
 Gap resync: per ``(venue, trading_pair)`` the book is INVALID from the start until the first
 snapshot. A gap on a book stream (``book_delta`` or ``book_snapshot``) invalidates it again.
@@ -15,21 +19,26 @@ Trade-stream gaps are counted but never invalidate the book, and trades always p
 
 from __future__ import annotations
 
+import heapq
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from data_type_primitives.tape import (
     BookDeltaRecord,
     BookSnapshotRecord,
     QuoteRecord,
     TapeGap,
+    TapeReader,
     TradeRecord,
-    merge_tapes,
     ns_to_seconds,
 )
+
+if TYPE_CHECKING:
+    from data_type_primitives.tape.records import TapeRecord
 
 from market_simulator.replay.data_types import ReplayEvent, ReplayEventType
 
@@ -46,7 +55,8 @@ class TapeReplayStats:
     snapshots: int = 0
     deltas: int = 0
     trades: int = 0
-    quotes_skipped: int = 0
+    quotes: int = 0
+    session_breaks: int = 0
     deltas_dropped: int = 0
     deltas_dropped_before_first_snapshot: int = 0
     book_resets: int = 0
@@ -60,7 +70,9 @@ def _levels(levels: tuple) -> list[tuple[Decimal, Decimal]]:
     return [(entry.price, entry.quantity) for entry in levels]
 
 
-def _common(record: BookSnapshotRecord | BookDeltaRecord | TradeRecord, eff_ns: int) -> dict:
+def _common(
+    record: BookSnapshotRecord | BookDeltaRecord | TradeRecord | QuoteRecord, eff_ns: int
+) -> dict:
     """Payload shared by all events; ``timestamp`` is the effective merge time.
 
     ``recv_ts_ns`` keeps the record's raw receive time (it may be older than ``eff_ns`` for
@@ -78,7 +90,7 @@ def _common(record: BookSnapshotRecord | BookDeltaRecord | TradeRecord, eff_ns: 
 
 
 def _event(
-    record: BookSnapshotRecord | BookDeltaRecord | TradeRecord,
+    record: BookSnapshotRecord | BookDeltaRecord | TradeRecord | QuoteRecord,
     event_type: ReplayEventType,
     data: dict,
     eff_ns: int,
@@ -93,7 +105,7 @@ def _event(
     )
 
 
-def _book_reset_event(gap: TapeGap, eff_ns: int) -> ReplayEvent:
+def _book_reset_event(gap: TapeGap | _Boundary, eff_ns: int) -> ReplayEvent:
     """Empty-book snapshot that wipes a pair's stale depth after a book-stream gap."""
     ts = ns_to_seconds(eff_ns)
     data = {
@@ -114,67 +126,207 @@ def _book_reset_event(gap: TapeGap, eff_ns: int) -> ReplayEvent:
     )
 
 
+_StreamKey = tuple[str, str, str]
+
+
+@dataclass
+class LoadedTape:
+    """One tape file mapped once: ``(effective ns, record | gap)`` items plus seq bounds.
+
+    ``effective ns`` is this file's own running max of ``recv_ts_ns``. ``first`` maps each
+    stream key to ``(first seq, item position)``; ``last`` to its last seq.
+    """
+
+    created_ts_ns: int
+    items: list[tuple[int, TapeRecord | TapeGap]]
+    first: dict[_StreamKey, tuple[int, int]]
+    last: dict[_StreamKey, int]
+
+
+@dataclass(frozen=True)
+class _Boundary:
+    """Cross-file seq discontinuity, positioned before the first record of its stream."""
+
+    venue: str
+    trading_pair: str
+    record_kind: str
+    expected: int
+    got: int
+    recv_ts_ns: int
+    session_break: bool
+    invalidates: bool = True
+
+
+def load_tape(path: str | Path) -> LoadedTape:
+    """Read one tape file (gap detection is per file) into a cacheable ``LoadedTape``."""
+    reader = TapeReader(path)
+    items: list[tuple[int, TapeRecord | TapeGap]] = []
+    first: dict[_StreamKey, tuple[int, int]] = {}
+    last: dict[_StreamKey, int] = {}
+    eff: int | None = None
+    for item in reader.read(emit_gaps=True):
+        if isinstance(item, TapeGap):
+            items.append((item.recv_ts_ns if eff is None else max(eff, item.recv_ts_ns), item))
+            continue
+        eff = item.recv_ts_ns if eff is None else max(eff, item.recv_ts_ns)
+        key = item.stream_key
+        first.setdefault(key, (item.seq, len(items)))
+        last[key] = item.seq
+        items.append((eff, item))
+    return LoadedTape(reader.header.created_ts_ns, items, first, last)
+
+
+def _boundaries(tapes: Sequence[LoadedTape]) -> dict[tuple[int, int], list[_Boundary]]:
+    """Cross-file seq checks: files ordered by header ``created_ts_ns`` (then registration)."""
+    last: dict[_StreamKey, int] = {}
+    out: dict[tuple[int, int], list[_Boundary]] = {}
+    for i in sorted(range(len(tapes)), key=lambda n: (tapes[n].created_ts_ns, n)):
+        tape = tapes[i]
+        for key, (seq, pos) in tape.first.items():
+            prev = last.get(key)
+            if prev is None or seq == prev + 1:
+                continue
+            rec = tape.items[pos][1]
+            # A delta stream break after this file's own snapshot of the pair is already resynced.
+            snap = tape.first.get((key[0], key[1], "book_snapshot"))
+            resynced = key[2] == "book_delta" and snap is not None and snap[1] < pos
+            out.setdefault((i, pos), []).append(
+                _Boundary(
+                    key[0],
+                    key[1],
+                    key[2],
+                    prev + 1,
+                    seq,
+                    rec.recv_ts_ns,
+                    session_break=seq <= 1 and prev >= seq,
+                    invalidates=not resynced,
+                )
+            )
+        last.update(tape.last)
+    return out
+
+
+def _keyed(
+    idx: int, tape: LoadedTape, bounds: dict[tuple[int, int], list[_Boundary]]
+) -> Iterator[tuple[int, int, int, int, object]]:
+    for pos, (eff, item) in enumerate(tape.items):
+        for boundary in bounds.get((idx, pos), ()):
+            yield eff, idx, pos, 0, boundary
+        yield eff, idx, pos, 1, item
+
+
+class _Replayer:
+    """Applies book validity over the merged multi-file stream and builds ReplayEvents."""
+
+    def __init__(self, stats: TapeReplayStats) -> None:
+        self.stats = stats
+        self.valid: set[tuple[str, str]] = set()
+        self.seen_snapshot: set[tuple[str, str]] = set()
+
+    def _invalidate(self, g: TapeGap | _Boundary, eff: int) -> list[ReplayEvent]:
+        key = (g.venue, g.trading_pair)
+        if g.record_kind in _BOOK_KINDS and key in self.valid:
+            self.valid.discard(key)
+            self.stats.book_resets += 1
+            return [_book_reset_event(g, max(eff, g.recv_ts_ns))]
+        return []
+
+    def gap(self, gap: TapeGap, eff: int) -> list[ReplayEvent]:
+        self._count_gap(gap)
+        return self._invalidate(gap, eff)
+
+    def _count_gap(self, gap: TapeGap) -> None:
+        self.stats.gaps.append(gap)
+        self.stats.gaps_by_gap_kind[gap.gap_kind] += 1
+        self.stats.gaps_by_record_kind[gap.record_kind] += 1
+
+    def boundary(self, b: _Boundary, eff: int) -> list[ReplayEvent]:
+        if b.session_break:
+            self.stats.session_breaks += 1
+        else:
+            self._count_gap(
+                TapeGap(
+                    b.venue,
+                    b.trading_pair,
+                    b.record_kind,
+                    cast("Any", "seq_cross_file"),
+                    b.expected,
+                    b.got,
+                    b.recv_ts_ns,
+                )
+            )
+        return self._invalidate(b, eff) if b.invalidates else []
+
+    def record(self, item: TapeRecord, eff: int) -> list[ReplayEvent]:
+        key = (item.venue, item.trading_pair)
+        stats = self.stats
+        if isinstance(item, BookSnapshotRecord):
+            self.valid.add(key)
+            self.seen_snapshot.add(key)
+            stats.snapshots += 1
+            data = _common(item, eff)
+            data["bids"] = _levels(item.bids)
+            data["asks"] = _levels(item.asks)
+            return [_event(item, ReplayEventType.ORDER_BOOK_SNAPSHOT, data, eff)]
+        if isinstance(item, QuoteRecord):
+            self.valid.add(key)
+            self.seen_snapshot.add(key)
+            stats.quotes += 1
+            data = _common(item, eff)
+            data["bids"] = [(item.bid_price, item.bid_size)] if item.bid_size > 0 else []
+            data["asks"] = [(item.ask_price, item.ask_size)] if item.ask_size > 0 else []
+            data["source"] = "quote"
+            return [_event(item, ReplayEventType.ORDER_BOOK_SNAPSHOT, data, eff)]
+        if isinstance(item, BookDeltaRecord):
+            if key not in self.valid:
+                stats.deltas_dropped += 1
+                if key not in self.seen_snapshot:
+                    stats.deltas_dropped_before_first_snapshot += 1
+                return []
+            stats.deltas += 1
+            data = _common(item, eff)
+            data["bid_diffs"] = _levels(item.bids)
+            data["ask_diffs"] = _levels(item.asks)
+            return [_event(item, ReplayEventType.ORDER_BOOK_DIFF, data, eff)]
+        stats.trades += 1
+        data = _common(item, eff)
+        data["price"] = item.price
+        data["amount"] = item.size
+        data["is_buyer_maker"] = item.side.name == "SELL"
+        data["trade_id"] = item.trade_id
+        data["book_authoritative"] = True
+        return [_event(item, ReplayEventType.TRADE, data, eff)]
+
+
+def replay_events(
+    tapes: Sequence[LoadedTape], stats: TapeReplayStats | None = None
+) -> Iterator[ReplayEvent]:
+    """Merge already-loaded tapes by effective ts and apply book validity over the merge.
+
+    Merge key: ``(effective ns, file registration order, position in file)``. Gap detection
+    is per file (done at load); cross-file seq continuity is checked between consecutive
+    files ordered by header ``created_ts_ns`` (see ``ReplayDataSource.add_tape``).
+    """
+    replayer = _Replayer(stats if stats is not None else TapeReplayStats())
+    bounds = _boundaries(tapes)
+    merged = heapq.merge(*(_keyed(i, t, bounds) for i, t in enumerate(tapes)), key=lambda x: x[:4])
+    for eff, _, _, _, item in merged:
+        if isinstance(item, _Boundary):
+            yield from replayer.boundary(item, eff)
+        elif isinstance(item, TapeGap):
+            yield from replayer.gap(item, eff)
+        else:
+            yield from replayer.record(cast("TapeRecord", item), eff)
+
+
 def iter_tape_events(
     *paths: str | Path,
     stats: TapeReplayStats | None = None,
 ) -> Iterator[ReplayEvent]:
-    """Yield ReplayEvents from one or more tapes, merged by ``recv_ts_ns``.
-
-    ``stats`` (if given) is updated as the iterator is consumed. Sequence gaps and book
-    validity are computed over the merged stream of all given files.
+    """Yield ReplayEvents from one or more tapes, merged by effective ``recv_ts_ns``.
 
     Event time (``ts_ns`` / ``timestamp``) is the effective merge time: the running max of
-    ``recv_ts_ns`` over the merged stream, so a late record is never replayed before
-    records that were already yielded. The raw time stays in ``data["recv_ts_ns"]``.
+    ``recv_ts_ns`` within each file, so a late record is never replayed before records of
+    its own file that were already yielded. The raw time stays in ``data["recv_ts_ns"]``.
     """
-    stats = stats if stats is not None else TapeReplayStats()
-    valid_books: set[tuple[str, str]] = set()
-    seen_snapshot: set[tuple[str, str]] = set()
-    eff_ns: int | None = None  # high-water mark of recv_ts_ns; first record seeds it
-
-    for item in merge_tapes(*paths, emit_gaps=True):
-        if isinstance(item, TapeGap):
-            stats.gaps.append(item)
-            stats.gaps_by_gap_kind[item.gap_kind] += 1
-            stats.gaps_by_record_kind[item.record_kind] += 1
-            gap_key = (item.venue, item.trading_pair)
-            if item.record_kind in _BOOK_KINDS and gap_key in valid_books:
-                valid_books.discard(gap_key)
-                stats.book_resets += 1
-                yield _book_reset_event(
-                    item, item.recv_ts_ns if eff_ns is None else max(eff_ns, item.recv_ts_ns)
-                )
-            continue
-
-        eff_ns = item.recv_ts_ns if eff_ns is None else max(eff_ns, item.recv_ts_ns)
-        key = (item.venue, item.trading_pair)
-        if isinstance(item, BookSnapshotRecord):
-            valid_books.add(key)
-            seen_snapshot.add(key)
-            stats.snapshots += 1
-            data = _common(item, eff_ns)
-            data["bids"] = _levels(item.bids)
-            data["asks"] = _levels(item.asks)
-            yield _event(item, ReplayEventType.ORDER_BOOK_SNAPSHOT, data, eff_ns)
-        elif isinstance(item, BookDeltaRecord):
-            if key not in valid_books:
-                stats.deltas_dropped += 1
-                if key not in seen_snapshot:
-                    stats.deltas_dropped_before_first_snapshot += 1
-                continue
-            stats.deltas += 1
-            data = _common(item, eff_ns)
-            data["bid_diffs"] = _levels(item.bids)
-            data["ask_diffs"] = _levels(item.asks)
-            yield _event(item, ReplayEventType.ORDER_BOOK_DIFF, data, eff_ns)
-        elif isinstance(item, TradeRecord):
-            stats.trades += 1
-            data = _common(item, eff_ns)
-            data["price"] = item.price
-            data["amount"] = item.size
-            data["is_buyer_maker"] = item.side.name == "SELL"
-            data["trade_id"] = item.trade_id
-            data["book_authoritative"] = True
-            yield _event(item, ReplayEventType.TRADE, data, eff_ns)
-        elif isinstance(item, QuoteRecord):
-            stats.quotes_skipped += 1
+    return replay_events([load_tape(p) for p in paths], stats)

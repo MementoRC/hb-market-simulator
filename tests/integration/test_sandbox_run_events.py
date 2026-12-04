@@ -10,6 +10,7 @@ from data_type_primitives.order_book import OrderBookEntry
 from data_type_primitives.tape import (
     BookDeltaRecord,
     BookSnapshotRecord,
+    QuoteRecord,
     TapeWriter,
     TradeRecord,
     ns_to_seconds,
@@ -269,6 +270,43 @@ class TestRunEventsNoLookAhead:
         engine.run_events(lambda e, c: seen.append(e.data.get("trade_id", "snapshot")))
 
         assert seen == ["snapshot", "t1", "later"]
+
+    def test_limit_order_fills_by_trade_through_on_quote_built_book(self, tmp_path):
+        path = tmp_path / "q.tape"
+        with TapeWriter(path) as writer:
+            writer.write(
+                QuoteRecord(
+                    venue="v",
+                    trading_pair=PAIR,
+                    recv_ts_ns=BASE_NS + MS,
+                    seq=0,
+                    bid_price=Decimal("50000"),
+                    bid_size=Decimal("5"),
+                    ask_price=Decimal("50100"),
+                    ask_size=Decimal("5"),
+                )
+            )
+            for i, ns in enumerate((BASE_NS + 2 * MS, BASE_NS + 3 * MS)):
+                writer.write(
+                    TradeRecord(
+                        venue="v",
+                        trading_pair=PAIR,
+                        recv_ts_ns=ns,
+                        seq=i,
+                        price=Decimal("48000"),
+                        size=Decimal("1"),
+                        side=DtpTradeType.SELL,
+                        trade_id=f"t{i + 1}",
+                    )
+                )
+        engine = _engine(path)
+        rec = _Recorder(engine, place_on="snapshot")
+
+        result = engine.run_events(rec)
+
+        assert rec.seen == ["snapshot", "t1", "t2"]
+        assert rec.filled_after["t1"] == Decimal("0.1")
+        assert result.orders_filled == 1
 
     def test_order_placed_on_last_record_never_fills(self, tmp_path):
         engine, rec, result = _run(tmp_path, [BASE_NS + MS, BASE_NS + 2 * MS], place_on="t2")

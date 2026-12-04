@@ -235,15 +235,21 @@ class TestTrades:
         assert stats.deltas == 1
         assert stats.deltas_dropped == 0
 
-    def test_quotes_are_skipped_and_counted(self, tmp_path):
+    def test_quotes_become_l1_snapshots_and_are_counted(self, tmp_path):
         b = TapeBuilder()
         b.quote()
         b.trade(100, 1, DtpTradeType.BUY)
         source = ReplayDataSource()
         stats = source.add_tape(b.write(tmp_path / "t.tape"))
         events = list(source.events())
-        assert len(events) == 1
-        assert stats.quotes_skipped == 1
+        assert [e.event_type for e in events] == [
+            ReplayEventType.ORDER_BOOK_SNAPSHOT,
+            ReplayEventType.TRADE,
+        ]
+        assert events[0].data["source"] == "quote"
+        assert events[0].data["bids"] == [(D(1), D(1))]
+        assert events[0].data["asks"] == [(D(2), D(1))]
+        assert stats.quotes == 1
 
 
 class TestMerge:

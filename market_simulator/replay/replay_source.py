@@ -8,6 +8,7 @@ consumes these events to drive the simulation.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -17,7 +18,12 @@ from market_simulator.replay.data_types import (
     ReplayEventType,
     event_time_ns,
 )
-from market_simulator.replay.tape_adapter import TapeReplayStats, iter_tape_events
+from market_simulator.replay.tape_adapter import (
+    LoadedTape,
+    TapeReplayStats,
+    load_tape,
+    replay_events,
+)
 from market_simulator.simulator.order_book import SimulatedOrderBook
 
 _BOOK_TYPES = (ReplayEventType.ORDER_BOOK_SNAPSHOT, ReplayEventType.ORDER_BOOK_DIFF)
@@ -39,7 +45,7 @@ class ReplayDataSource:
     def __init__(self) -> None:
         self._events: list[ReplayEvent] = []
         self._sorted = False
-        self._tape_paths: list[str | Path] = []
+        self._tapes: list[LoadedTape] = []
         self._tape_book_pairs: set[str] = set()
         self._plain_book_pairs: set[str] = set()
 
@@ -147,25 +153,39 @@ class ReplayDataSource:
         self._sorted = False
 
     def add_tape(self, *paths: str | Path) -> TapeReplayStats:
-        """Register hb-tape files (merged by recv_ts_ns) with the replay stream.
+        """Register hb-tape files (merged by effective recv time) with the replay stream.
 
-        All tape paths registered on this source (this call and earlier ones) are merged
-        TOGETHER through one ``merge_tapes``, so sequence gaps, late records and book
-        validity are computed over the merged stream, not per call. For simplicity the
-        tapes are re-materialized eagerly on every call; the returned stats are cumulative
-        over all registered paths and are a fresh object each call (earlier ones are stale).
+        Each file is read exactly once, when added (its mapped records and gap markers are
+        cached; the path is never re-opened). Gap detection is per recording file, with its own
+        running-max effective time. The cached files are merged by effective ts (ties: file
+        registration order, then position in file), and book validity (invalid until a
+        snapshot or quote; reset on a book-stream gap; deltas dropped while invalid) is applied
+        over the merged stream per ``(venue, pair)``. A file that begins with deltas continues
+        the current book state.
+
+        Cross-file continuity: files are ordered by header ``created_ts_ns`` (ties:
+        registration order). For each ``(venue, pair, kind)`` stream the next file's first seq is
+        compared with the previous file's last seq: ``prev + 1`` is continuous (no event);
+        a first seq of 0/1 that does not continue the stream is a recorder restart, counted in
+        ``stats.session_breaks``; anything else is a cross-file gap (``gap_kind ==
+        "seq_cross_file"``, counted in ``stats.gaps``). Both invalidate (reset) the book on
+        book streams only; quote and trade streams need no reset.
+
+        The returned stats are cumulative over all registered files and are a fresh object
+        each call (earlier ones are stale).
 
         A trading pair that has tape book data cannot also have non-tape snapshots/diffs
-        (in either order of adding): ``ValueError``.
+        (in either order of adding): ``ValueError``. Non-tape trades for a tape-book pair
+        are treated as ``book_authoritative`` (they only update the last trade price).
         """
-        all_paths = [*self._tape_paths, *paths]
+        tapes = [*self._tapes, *(load_tape(p) for p in paths)]
         stats = TapeReplayStats()
-        tape_events = list(iter_tape_events(*all_paths, stats=stats))
+        tape_events = list(replay_events(tapes, stats))
         tape_book_pairs = {e.trading_pair for e in tape_events if e.event_type in _BOOK_TYPES}
         self._check_no_mix(tape_book_pairs & self._plain_book_pairs)
         self._events = [e for e in self._events if e.ts_ns is None]
         self._events.extend(tape_events)
-        self._tape_paths = all_paths
+        self._tapes = tapes
         self._tape_book_pairs = tape_book_pairs
         self._sorted = False
         return stats
@@ -175,7 +195,8 @@ class ReplayDataSource:
         if pairs:
             raise ValueError(
                 f"Mixing tape book data and non-tape snapshots/diffs for the same trading "
-                f"pair is unsupported: {sorted(pairs)}"
+                f"pair is unsupported: {sorted(pairs)}; "
+                f"use separate ReplayDataSource instances per segment"
             )
 
     def _register_plain_book_pairs(self, pairs: set[str]) -> None:
@@ -214,7 +235,18 @@ class ReplayDataSource:
                 continue
             if end_time is not None and event.timestamp > end_time:
                 break
-            yield event
+            yield self._materialize(event)
+
+    def _materialize(self, event: ReplayEvent) -> ReplayEvent:
+        """Non-tape trades of a tape-book pair only update the last price (never depth)."""
+        if (
+            event.event_type == ReplayEventType.TRADE
+            and event.ts_ns is None
+            and event.trading_pair in self._tape_book_pairs
+            and not event.data.get("book_authoritative")
+        ):
+            return replace(event, data={**event.data, "book_authoritative": True})
+        return event
 
     @property
     def time_range(self) -> tuple[float, float] | None:

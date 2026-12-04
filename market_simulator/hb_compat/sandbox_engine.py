@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import itertools
 import logging
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -33,10 +34,12 @@ from market_simulator.simulator.matching_engine import LimitOrderEngine, Matchin
 logger = logging.getLogger(__name__)
 
 
-def _tag_events(idx: int, events: Iterable[ReplayEvent]) -> Iterator[tuple[int, int, ReplayEvent]]:
-    """Tag each event with (event ns, stream index); binds ``idx`` per stream."""
-    for event in events:
-        yield event_time_ns(event), idx, event
+def _tag_events(
+    idx: int, events: Iterable[ReplayEvent]
+) -> Iterator[tuple[int, float, int, int, ReplayEvent]]:
+    """Tag events with the merge key (ns, raw float ts, stream index, position in stream)."""
+    for pos, event in enumerate(events):
+        yield event_time_ns(event), event.timestamp, idx, pos, event
 
 
 # ---------------------------------------------------------------------------
@@ -287,10 +290,10 @@ class SandboxEngine:
 
         Order types: LIMIT orders follow the strictly-later rule above. A MARKET order is
         matched once, synchronously at placement, against the book as of record i (a
-        zero-latency taker using only data already seen), at the best price. If that side of
-        the book is empty (e.g. after a gap reset) nothing fills and the order is NOT
-        cancelled: it stays open and is retried by every later record's tick, so it can
-        fill against a later snapshot.
+        zero-latency taker using only data already seen): a synchronous matching attempt at
+        placement whose price/quantity depend on the configured matching engine (e.g. VWAP
+        across levels with OrderBookDepthEngine); any open remainder (empty or insufficient
+        book) is retried on later records.
 
         Records with event time below ``start_timestamp`` are not stepped. First ALL
         sources are warmed up (every pre-window record, in global order): snapshots, diffs,
@@ -313,12 +316,8 @@ class SandboxEngine:
                 _tag_events(idx, source.events(end_time=end))
                 for idx, source in enumerate(self._replay_sources.values())
             ),
-            key=lambda t: (t[0], t[1]),
+            key=lambda t: t[:4],
         )
-        warm_up: list[tuple[int, int, ReplayEvent]] = []
-        in_window: list[tuple[int, int, ReplayEvent]] = []
-        for item in merged:
-            (warm_up if item[2].timestamp < start else in_window).append(item)
 
         def books_of(idx: int) -> dict:
             connector = connectors[idx]
@@ -329,13 +328,19 @@ class SandboxEngine:
 
         # Phase 1: warm up ALL sources (global order) before stepping any in-window event.
         # Pre-window trades update book state too (consuming depth in float-only replay) but
-        # trigger no exchange matching, ticks or callbacks.
-        for _, idx, event in warm_up:
-            apply_replay_event(event, books_of(idx))
+        # trigger no exchange matching, ticks or callbacks. The merged iterator is drained
+        # lazily (no buffering); the first in-window record ends the phase.
+        merged_iter = iter(merged)
+        pending: list[tuple[int, float, int, int, ReplayEvent]] = []
+        for item in merged_iter:
+            if item[4].timestamp >= start:
+                pending.append(item)
+                break
+            apply_replay_event(item[4], books_of(item[2]))
 
-        # Phase 2: step the in-window events.
+        # Phase 2: step the in-window events (streamed in global order).
         count = 0
-        for ns, idx, event in in_window:
+        for ns, _, idx, _, event in itertools.chain(pending, merged_iter):
             connector = connectors[idx]
             order_books = books_of(idx)
             if count == 0:
