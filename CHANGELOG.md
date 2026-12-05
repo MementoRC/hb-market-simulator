@@ -1,0 +1,15 @@
+# Changelog
+
+## [0.3.3](https://github.com/MementoRC/hb-market-simulator/compare/v0.3.2...v0.3.3) (2026-12-04)
+
+
+### Features
+
+* **fees:** per-venue tiered fee presets (Kraken first) + is_maker override ([#90](https://github.com/MementoRC/hb-market-simulator/issues/90)) ([bd3d806](https://github.com/MementoRC/hb-market-simulator/commit/bd3d806034f6a13b9fcf390fa66cd8037c426679))
+* **matching:** trade-tape-driven TradeThroughFillEngine (no fill on touch) ([#89](https://github.com/MementoRC/hb-market-simulator/issues/89)) ([600078b](https://github.com/MementoRC/hb-market-simulator/commit/600078bfdd0d16fa0c783028ffadf1362c301fce))
+
+
+### Bug Fixes
+
+* **ci:** fail-closed release tagging on main (sync with hb-market-data[#78](https://github.com/MementoRC/hb-market-simulator/issues/78)) ([#95](https://github.com/MementoRC/hb-market-simulator/issues/95)) ([f309197](https://github.com/MementoRC/hb-market-simulator/commit/f309197c783f2c3befd8883b95eddba1bf581ba4))
+* **ci:** tag releases on main via gh release create ([#93](https://github.com/MementoRC/hb-market-simulator/issues/93)) ([3b47c34](https://github.com/MementoRC/hb-market-simulator/commit/3b47c34816dfac7f358e3fd22c7ac43dbd8e81ba))

@@ -11,9 +11,10 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 
-from market_simulator.core.events import EventBus, MarketEvent
+from market_simulator.core.events import MarketEvent, SimulatorEvent
 from market_simulator.core.types import (
     InFlightOrder,
     OrderStatus,
@@ -24,6 +25,7 @@ from market_simulator.core.types import (
     TradeType,
     TradingRule,
 )
+from market_simulator.hb_compat.event_bus_adapter import EventBusAdapter
 from market_simulator.simulator.balance_manager import BalanceManager
 from market_simulator.simulator.fee_model import FeeModel, FlatFeeModel
 from market_simulator.simulator.matching_engine import LimitOrderEngine, MatchingEngine
@@ -151,7 +153,7 @@ class SimulatedExchange:
         self._matching_engine = matching_engine or LimitOrderEngine()
         self._order_tracker = OrderTracker()
         self._fee_model = fee_model or FlatFeeModel()
-        self._event_bus = EventBus()
+        self._event_bus = EventBusAdapter()
         self._trigger_engine: TriggerEngine = trigger_engine or StandardTriggerEngine()
 
         # Trading rules
@@ -204,7 +206,7 @@ class SimulatedExchange:
         return self._order_tracker.in_flight_orders
 
     @property
-    def event_bus(self) -> EventBus:
+    def event_bus(self) -> EventBusAdapter:
         return self._event_bus
 
     @property
@@ -263,13 +265,13 @@ class SimulatedExchange:
     # Event delegation
     # -------------------------------------------------------------------
 
-    def add_listener(self, event_tag: int, listener: Callable) -> None:
+    def add_listener(self, event_tag: Enum | int, listener: Callable) -> None:
         self._event_bus.add_listener(event_tag, listener)
 
-    def remove_listener(self, event_tag: int, listener: Callable) -> None:
+    def remove_listener(self, event_tag: Enum | int, listener: Callable) -> None:
         self._event_bus.remove_listener(event_tag, listener)
 
-    def trigger_event(self, event_tag: int, message: Any) -> None:
+    def trigger_event(self, event_tag: Enum | int, message: Any) -> None:
         self._event_bus.trigger_event(event_tag, message)
 
     # -------------------------------------------------------------------
@@ -334,7 +336,7 @@ class SimulatedExchange:
             locked_currency = order.quote_asset
             collateral_price = (
                 order.trigger_price
-                if (order.order_type.is_conditional and order.trigger_price is not None)
+                if (order.order_type.is_conditional_type() and order.trigger_price is not None)
                 else order.price
             )
             locked_amount = order.remaining_amount * collateral_price
@@ -345,7 +347,7 @@ class SimulatedExchange:
         self._balance_manager.apply_cancel(locked_currency, locked_amount)
 
         # Clean up any trailing stop reference for cancelled conditional orders.
-        if order.order_type.is_conditional and isinstance(
+        if order.order_type.is_conditional_type() and isinstance(
             self._trigger_engine, StandardTriggerEngine
         ):
             self._trigger_engine.clear_trailing_reference(client_order_id)
@@ -400,6 +402,36 @@ class SimulatedExchange:
 
             self._process_fill(order, result.fill_price, result.fill_amount)
 
+    def process_trade(
+        self,
+        trading_pair: str,
+        price: Decimal,
+        amount: Decimal,
+        aggressor_side: TradeType | None,
+        timestamp: float | None = None,
+    ) -> None:
+        """Deliver a tape trade to the matching engine and apply resulting fills.
+
+        Fills are stamped with ``timestamp`` (the tape event time) when given,
+        else the exchange's current timestamp. The tape trade is already applied
+        to the order book by the caller, so fills here do not consume book depth.
+        Engines that do not consume trades (default hook) produce no fills.
+        """
+        orders = list(self._order_tracker.non_conditional_orders)
+        for order, result in self._matching_engine.match_trade(
+            trading_pair, price, amount, aggressor_side, orders
+        ):
+            if not order.is_open:  # cancelled/closed since the snapshot
+                continue
+            self._process_fill(
+                order,
+                result.fill_price,
+                result.fill_amount,
+                timestamp=timestamp,
+                apply_to_book=False,
+                is_maker=True,
+            )
+
     # -------------------------------------------------------------------
     # Internal methods
     # -------------------------------------------------------------------
@@ -446,7 +478,7 @@ class SimulatedExchange:
             lock_currency = trading_pair.split("-")[1]
             collateral_price = (
                 trigger_price
-                if (order_type.is_conditional and trigger_price is not None)
+                if (order_type.is_conditional_type() and trigger_price is not None)
                 else price
             )
             lock_amount = amount * collateral_price
@@ -466,8 +498,11 @@ class SimulatedExchange:
             )
             return order.client_order_id
 
-        # Transition to OPEN and emit created event
+        # Transition to OPEN and register with the engine before the order becomes
+        # observable to event listeners (so no trade can slip past registration).
         self._order_tracker.open_order(order.client_order_id, timestamp=self._current_timestamp)
+        if not order.is_conditional:
+            self._matching_engine.on_order_placed(order)
 
         event_tag = (
             MarketEvent.BuyOrderCreated
@@ -545,7 +580,7 @@ class SimulatedExchange:
             locked_currency = order.quote_asset
             collateral_price = (
                 order.trigger_price
-                if (order.order_type.is_conditional and order.trigger_price is not None)
+                if (order.order_type.is_conditional_type() and order.trigger_price is not None)
                 else order.price
             )
             locked_amount = order.remaining_amount * collateral_price
@@ -561,7 +596,7 @@ class SimulatedExchange:
 
         # Step 2: Emit OrderTriggered event.
         self._event_bus.trigger_event(
-            MarketEvent.OrderTriggered,
+            SimulatorEvent.OrderTriggered,
             OrderTriggeredEvent(
                 timestamp=timestamp,
                 original_order_id=original_order_id,
@@ -591,8 +626,8 @@ class SimulatedExchange:
         logger.debug(
             "Fired conditional order %s (%s %s %s) → new MARKET order placed",
             original_order_id,
-            order.order_type.value,
-            order.trade_type.value,
+            order.order_type.name,
+            order.trade_type.name,
             trading_pair,
         )
 
@@ -601,15 +636,28 @@ class SimulatedExchange:
         order: InFlightOrder,
         fill_price: Decimal,
         fill_amount: Decimal,
+        timestamp: float | None = None,
+        apply_to_book: bool = True,
+        is_maker: bool | None = None,
     ) -> None:
-        """Process a fill: update balance, order state, emit events."""
+        """Process a fill: update balance, order state, emit events.
+
+        ``timestamp`` overrides the exchange clock for stamping (tape fills);
+        ``apply_to_book=False`` skips consuming book liquidity (the tape trade
+        was already applied to the book).
+        ``is_maker`` (None = decide from order type) is forwarded to the fee
+        model only when set, so custom FeeModels with the old signature work.
+        """
+        now = self._current_timestamp if timestamp is None else timestamp
         # Calculate fee
+        fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
         fee = self._fee_model.calculate_fee(
             order.trading_pair,
             order.trade_type,
             order.order_type,
             fill_amount,
             fill_price,
+            **fee_kwargs,
         )
         fee_amount = fee.total_flat_fee
         fee_currency = order.quote_asset  # Default to quote
@@ -630,7 +678,7 @@ class SimulatedExchange:
 
         # Update order state
         order.update_with_fill(fill_price, fill_amount, fee_amount)
-        order.last_update_timestamp = self._current_timestamp
+        order.last_update_timestamp = now
 
         # Generate trade ID
         self._trade_counter += 1
@@ -640,7 +688,7 @@ class SimulatedExchange:
         self._event_bus.trigger_event(
             MarketEvent.OrderFilled,
             OrderFilledEvent(
-                timestamp=self._current_timestamp,
+                timestamp=now,
                 order_id=order.client_order_id,
                 trading_pair=order.trading_pair,
                 trade_type=order.trade_type,
@@ -662,7 +710,7 @@ class SimulatedExchange:
             self._event_bus.trigger_event(
                 event_tag,
                 OrderCompletedEvent(
-                    timestamp=self._current_timestamp,
+                    timestamp=now,
                     order_id=order.client_order_id,
                     trading_pair=order.trading_pair,
                     order_type=order.order_type,
@@ -676,5 +724,5 @@ class SimulatedExchange:
 
         # Apply trade to order book (consume liquidity)
         order_book = self._order_books.get(order.trading_pair)
-        if order_book:
+        if order_book and apply_to_book:
             order_book.apply_trade(fill_price, fill_amount, order.trade_type)

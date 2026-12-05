@@ -11,15 +11,17 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("hummingbot", reason="hummingbot not installed (CI-safe skip)")
-
 from market_simulator.core.types import OrderType as SimOrderType
 from market_simulator.hb_compat.sandbox_engine import SandboxConfig, SandboxEngine, SimulationResult
 from market_simulator.replay.data_loader import load_candles_csv
 from market_simulator.replay.replay_source import ReplayDataSource
 from market_simulator.simulator.exchange import SimulatedExchangeConfig
 from market_simulator.simulator.fee_model import FlatFeeModel, ZeroFeeModel
-from market_simulator.simulator.matching_engine import ImmediateFillEngine, LimitOrderEngine
+from market_simulator.simulator.matching_engine import (
+    ImmediateFillEngine,
+    LimitOrderEngine,
+    TradeThroughFillEngine,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -313,3 +315,63 @@ class TestSandboxEngineOrderCancellation:
         assert result.orders_cancelled == 1
         balances = result.final_balances["sim_ex"]
         assert balances["USDT"] == Decimal("100000")
+
+
+class TestSandboxTradeThroughFill:
+    def test_replayed_through_trade_fills_resting_limit(self):
+        config = SandboxConfig(
+            tick_interval=60.0,
+            exchanges=[
+                SimulatedExchangeConfig(
+                    name="sim_ex",
+                    trading_pairs=["BTC-USDT"],
+                    initial_balances={"USDT": Decimal("100000"), "BTC": Decimal("2.0")},
+                )
+            ],
+            matching_engine=TradeThroughFillEngine(),
+            fee_model=ZeroFeeModel(),
+        )
+        engine = SandboxEngine(config)
+        source = ReplayDataSource()
+        source.add_order_book_snapshots(
+            [
+                {
+                    "timestamp": 1000.0,
+                    "trading_pair": "BTC-USDT",
+                    "bids": [(Decimal("50000"), Decimal("5"))],
+                    "asks": [(Decimal("50100"), Decimal("5"))],
+                }
+            ]
+        )
+        source.add_trades(
+            [
+                {  # through our 49000 bid, SELL aggressor
+                    "timestamp": 1120.0,
+                    "trading_pair": "BTC-USDT",
+                    "price": "48000",
+                    "amount": "1",
+                    "is_buyer_maker": True,
+                },
+            ]
+        )
+        engine.add_replay_data("sim_ex", source)
+
+        placed: list[str] = []
+
+        def on_tick(timestamp, connectors):
+            if not placed:
+                placed.append(
+                    connectors["sim_ex"].sim_exchange.buy(
+                        "BTC-USDT", Decimal("0.1"), SimOrderType.LIMIT, Decimal("49000")
+                    )
+                )
+
+        result = engine.run(on_tick=on_tick)
+
+        order = engine.get_connector("sim_ex").sim_exchange.get_in_flight_order(placed[0])
+        assert order.filled_amount == Decimal("0.1")
+        assert order.filled_price == Decimal("49000")
+        assert result.orders_filled == 1
+        balances = result.final_balances["sim_ex"]
+        assert balances["BTC"] == Decimal("2.1")
+        assert balances["USDT"] == Decimal("100000") - Decimal("4900")

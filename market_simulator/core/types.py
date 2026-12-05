@@ -1,52 +1,36 @@
 """Core data types for market simulation.
 
-These types are standalone — no hummingbot imports. The hb_compat layer maps
-these to/from hummingbot's own types (OrderType, TradeType, PriceType, etc.).
+OrderType, TradeType, PriceType and PositionAction are the canonical enums
+from hb-data-type-primitives, re-exported via the hb_compat layer (see
+hb_compat/common.py — ADR 0001 Group D). OrderStatus, TradingRule, TradeFee
+and InFlightOrder are deliberately simulator-specific: they have no DTP
+equivalent, or a different shape (DTP's OrderState and TradeFeeBase hierarchy
+differ); see hb-market-simulator issue #58 for the rationale.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from enum import Enum, IntEnum, auto
+from enum import Enum, auto
+
+from market_simulator.hb_compat.common import OrderType, PositionAction, PriceType, TradeType
+
+__all__ = [
+    "InFlightOrder",
+    "MatchResult",
+    "OrderStatus",
+    "OrderType",
+    "PositionAction",
+    "PriceType",
+    "TradeFee",
+    "TradeType",
+    "TradingRule",
+]
 
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
-
-
-class OrderType(Enum):
-    MARKET = "MARKET"
-    LIMIT = "LIMIT"
-    LIMIT_MAKER = "LIMIT_MAKER"
-    STOP_LOSS = "STOP_LOSS"
-    STOP_LOSS_LIMIT = "STOP_LOSS_LIMIT"
-    TAKE_PROFIT = "TAKE_PROFIT"
-    TAKE_PROFIT_LIMIT = "TAKE_PROFIT_LIMIT"
-    TRAILING_STOP = "TRAILING_STOP"
-
-    @property
-    def is_conditional(self) -> bool:
-        """Return True if this order type requires a trigger condition before execution."""
-        return self in (
-            OrderType.STOP_LOSS,
-            OrderType.STOP_LOSS_LIMIT,
-            OrderType.TAKE_PROFIT,
-            OrderType.TAKE_PROFIT_LIMIT,
-            OrderType.TRAILING_STOP,
-        )
-
-
-class TradeType(Enum):
-    BUY = "BUY"
-    SELL = "SELL"
-
-
-class PriceType(IntEnum):
-    MidPrice = 1
-    BestBid = 2
-    BestAsk = 3
-    LastTrade = 4
 
 
 class OrderStatus(Enum):
@@ -57,12 +41,6 @@ class OrderStatus(Enum):
     PENDING_CANCEL = auto()
     CANCELLED = auto()
     FAILED = auto()
-
-
-class PositionAction(Enum):
-    OPEN = "OPEN"
-    CLOSE = "CLOSE"
-    NIL = "NIL"
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +82,7 @@ class TradeFee:
 
     @property
     def total_flat_fee(self) -> Decimal:
-        return sum(amount for _, amount in self.flat_fees) if self.flat_fees else Decimal("0")
+        return sum((amount for _, amount in self.flat_fees), Decimal("0"))
 
 
 @dataclass
@@ -132,7 +110,7 @@ class InFlightOrder:
 
     @property
     def is_conditional(self) -> bool:
-        return self.order_type.is_conditional
+        return self.order_type.is_conditional_type()
 
     @property
     def is_open(self) -> bool:

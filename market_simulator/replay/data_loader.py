@@ -10,8 +10,28 @@ import csv
 import logging
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_optional_bool(value: Any) -> bool | None:
+    """Parse a tape flag, preserving missing/blank/null as None (unknown)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1"):
+            return True
+        if text in ("false", "0"):
+            return False
+        return None
+    try:
+        if value != value:  # NaN (pandas missing)
+            return None
+    except (TypeError, ValueError):
+        return None
+    return bool(value)
 
 
 def load_trades_csv(path: Path, trading_pair: str = "") -> list[dict]:
@@ -34,7 +54,7 @@ def load_trades_csv(path: Path, trading_pair: str = "") -> list[dict]:
                     "trade_id": row.get("trade_id", ""),
                     "price": Decimal(row["price"]),
                     "amount": Decimal(row["amount"]),
-                    "is_buyer_maker": row.get("is_buyer_maker", "false").lower() == "true",
+                    "is_buyer_maker": _parse_optional_bool(row.get("is_buyer_maker")),
                 }
             )
     trades.sort(key=lambda t: t["timestamp"])
@@ -108,7 +128,7 @@ def load_trades_parquet(path: Path, trading_pair: str = "") -> list[dict]:
         raise ImportError("pandas is required for Parquet support") from err
 
     df = pd.read_parquet(path)
-    trades = []
+    trades: list[dict[str, Any]] = []
     for _, row in df.iterrows():
         pair = trading_pair or str(row.get("trading_pair", ""))
         trades.append(
@@ -118,7 +138,7 @@ def load_trades_parquet(path: Path, trading_pair: str = "") -> list[dict]:
                 "trade_id": str(row.get("trade_id", "")),
                 "price": Decimal(str(row["price"])),
                 "amount": Decimal(str(row["amount"])),
-                "is_buyer_maker": bool(row.get("is_buyer_maker", False)),
+                "is_buyer_maker": _parse_optional_bool(row.get("is_buyer_maker")),
             }
         )
     trades.sort(key=lambda t: t["timestamp"])
@@ -133,7 +153,7 @@ def load_candles_parquet(path: Path, trading_pair: str = "") -> list[dict]:
         raise ImportError("pandas is required for Parquet support") from err
 
     df = pd.read_parquet(path)
-    candles = []
+    candles: list[dict[str, Any]] = []
     for _, row in df.iterrows():
         pair = trading_pair or str(row.get("trading_pair", ""))
         candles.append(
