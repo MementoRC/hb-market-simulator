@@ -51,19 +51,6 @@ jobs:
           fi
           echo "Security scanning passed"
 
-  branch-policy:
-    name: "Branch Policy"
-    runs-on: ubuntu-latest
-    permissions: {}
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
-    steps:
-      - name: Check source branch
-        run: |
-          if [ "${{ github.head_ref }}" != "development" ]; then
-            echo "PRs to main must come from development branch"
-            exit 1
-          fi
-
   ci-success:
     name: "CI Success"
     runs-on: ubuntu-latest
