@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4](https://github.com/MementoRC/hb-market-simulator/compare/v0.3.3...v0.3.4) (2026-12-06)
+
+
+### Bug Fixes
+
+* **ci:** harden promotion tagging and move Branch Policy to its own workflow ([#103](https://github.com/MementoRC/hb-market-simulator/issues/103)) ([9844fc8](https://github.com/MementoRC/hb-market-simulator/commit/9844fc8b3eabebf7b5c91f58712cd2108d93fbab))
+
 ## [0.3.3](https://github.com/MementoRC/hb-market-simulator/compare/v0.3.2...v0.3.3) (2026-12-04)
 
 
