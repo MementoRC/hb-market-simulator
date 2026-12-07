@@ -11,7 +11,8 @@ dependencies = [
     "pydantic>=2",
     "numpy>=1.20.0",
     "hb-event-bus @ git+https://github.com/MementoRC/hb-event-bus.git@v0.3.0",
-    "hb-data-type-primitives @ git+https://github.com/MementoRC/hb-data-type-primitives.git@v0.1.0",
+    # intended range: >=0.13.3,<0.14 (a direct URL cannot carry a range)
+    "hb-data-type-primitives @ git+https://github.com/MementoRC/hb-data-type-primitives.git@v0.13.3",
 ]
 
 [build-system]
