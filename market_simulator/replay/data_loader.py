@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import csv
 import logging
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -94,26 +94,30 @@ def load_order_book_snapshots_csv(path: Path, trading_pair: str = "") -> list[di
     """Load order book snapshots from CSV.
 
     Expected columns: timestamp, side, price, quantity
-    Groups by timestamp to form snapshots.
+    Groups by (timestamp, trading pair) to form snapshots.
 
     Returns list of dicts: {timestamp, trading_pair, bids: [...], asks: [...]}
     """
-    rows_by_ts: dict[float, dict] = {}
+    rows_by_group: dict[tuple[float, str], dict] = {}
 
     with open(path, newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
             ts = float(row["timestamp"])
-            pair = trading_pair or row.get("trading_pair", "")
-            if ts not in rows_by_ts:
-                rows_by_ts[ts] = {"timestamp": ts, "trading_pair": pair, "bids": [], "asks": []}
-            entry = (Decimal(row["price"]), Decimal(row["quantity"]))
-            if row["side"].lower() in ("bid", "buy"):
-                rows_by_ts[ts]["bids"].append(entry)
-            else:
-                rows_by_ts[ts]["asks"].append(entry)
+            pair = _require_pair(trading_pair or row.get("trading_pair", "") or "")
+            group = (ts, pair)
+            if group not in rows_by_group:
+                rows_by_group[group] = {
+                    "timestamp": ts,
+                    "trading_pair": pair,
+                    "bids": [],
+                    "asks": [],
+                }
+            entry = (Decimal(row["price"]), _diff_quantity(row["quantity"]))
+            key = "bids" if _is_bid_side(row["side"]) else "asks"
+            rows_by_group[group][key].append(entry)
 
-    return sorted(rows_by_ts.values(), key=lambda s: s["timestamp"])
+    return sorted(rows_by_group.values(), key=lambda s: s["timestamp"])
 
 
 def _is_bid_side(side: str) -> bool:
@@ -128,7 +132,12 @@ def _is_bid_side(side: str) -> bool:
 
 def _diff_quantity(raw: object) -> Decimal:
     """Parse a diff quantity; negative sizes are rejected (zero deletes the level)."""
-    quantity = Decimal(str(raw))
+    try:
+        quantity = Decimal(str(raw))
+    except InvalidOperation as err:
+        raise ValueError(f"Invalid order book diff quantity {raw!r}") from err
+    if not quantity.is_finite():
+        raise ValueError(f"Non-finite order book diff quantity {quantity}")
     if quantity < 0:
         raise ValueError(f"Negative order book diff quantity {quantity}; use 0 to delete a level")
     return quantity
@@ -192,7 +201,7 @@ def load_order_book_diffs_parquet(path: Path, trading_pair: str = "") -> list[di
     for _, row in df.iterrows():
         ts = float(row["timestamp"])
         raw_pair = row.get("trading_pair", "")
-        pair = _require_pair(trading_pair or ("" if raw_pair is None else str(raw_pair)))
+        pair = _require_pair(trading_pair or ("" if pd.isna(raw_pair) else str(raw_pair)))
         group = (ts, pair)
         if group not in rows_by_ts:
             rows_by_ts[group] = {

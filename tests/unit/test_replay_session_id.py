@@ -235,10 +235,11 @@ class TestPairsIndependent:
         # be ignored (no ValueError), so a rejection of it cannot be masked by PAIR.
         f1 = _write(
             tmp_path / "f1.tape",
-            [_snap(1, 1), _eth(1, 1), _snap(5, 2), _eth(12, 2)],
+            [_snap(1, 1), _eth(1, 1), _snap(5, 2), _eth(12, 4)],
             SID_A,
         )
-        f2 = _write(tmp_path / "f2.tape", [_snap(10, 3)], SID_B)
+        # Second named session also holds an ETH record inside A's ETH range (1..12).
+        f2 = _write(tmp_path / "f2.tape", [_eth(8, 2), _snap(10, 3)], SID_B)
         f3 = _write(tmp_path / "f3.tape", [_eth(10, 3)])
         stats = ReplayDataSource().add_tape(f1, f2, f3)
         assert stats.session_breaks == 1  # PAIR's B session only
