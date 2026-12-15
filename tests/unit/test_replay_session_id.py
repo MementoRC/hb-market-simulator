@@ -229,12 +229,25 @@ class TestPairsIndependent:
         assert stats.session_breaks == 1
         assert stats.gaps_total == 0
 
-    def test_overlap_in_mixed_pair_is_ignored_while_session_pair_still_raises(self, tmp_path):
+    def test_overlap_in_mixed_pair_is_ignored_when_session_pair_is_disjoint(self, tmp_path):
+        # PAIR sessions A (1..5) and B (10) are disjoint; ETH mixes an id file (1..12) with a
+        # legacy file (10) whose ranges overlap. Only the ETH overlap is under test: it must
+        # be ignored (no ValueError), so a rejection of it cannot be masked by PAIR.
+        f1 = _write(
+            tmp_path / "f1.tape",
+            [_snap(1, 1), _eth(1, 1), _snap(5, 2), _eth(12, 2)],
+            SID_A,
+        )
+        f2 = _write(tmp_path / "f2.tape", [_snap(10, 3)], SID_B)
+        f3 = _write(tmp_path / "f3.tape", [_eth(10, 3)])
+        stats = ReplayDataSource().add_tape(f1, f2, f3)
+        assert stats.session_breaks == 1  # PAIR's B session only
+
+    def test_overlap_in_session_pair_still_raises(self, tmp_path):
         f1 = _write(tmp_path / "f1.tape", [_snap(1, 1), _snap(12, 2)], SID_A)
         f2 = _write(tmp_path / "f2.tape", [_snap(10, 1)], SID_B)
-        f3 = _write(tmp_path / "f3.tape", [_eth(5, 1)])
         with pytest.raises(ValueError, match=PAIR):
-            ReplayDataSource().add_tape(f1, f2, f3)
+            ReplayDataSource().add_tape(f1, f2)
 
 
 class TestReviewFixes:

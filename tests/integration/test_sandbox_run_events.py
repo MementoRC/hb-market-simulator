@@ -84,6 +84,7 @@ class _Recorder:
         self.engine = engine
         self.place_on = place_on
         self.order_id: str | None = None
+        self.filled_at_placement: Decimal | None = None
         self.seen: list[str] = []
         self.filled_after: dict[str, Decimal] = {}
         self.clock_ns: list[int] = []
@@ -98,6 +99,8 @@ class _Recorder:
             self.filled_after[trade_id] = order.filled_amount
         if trade_id == self.place_on:
             self.order_id = exchange.buy(PAIR, Decimal("0.1"), SimOrderType.LIMIT, Decimal("49000"))
+            # State right after placement, inside the placing record's callback.
+            self.filled_at_placement = exchange.get_in_flight_order(self.order_id).filled_amount
 
 
 def _run(tmp_path, trade_ns: list[int], place_on: str):
@@ -115,6 +118,7 @@ class TestRunEventsNoLookAhead:
 
         assert rec.seen == ["snapshot", "t1", "t2", "t3"]
         # Placed in the callback of t1: the t1 trade (which went through the price) is not used.
+        assert rec.filled_at_placement == Decimal("0")
         assert rec.filled_after["t2"] == Decimal("0.1")
         order = engine.get_connector("sim_ex").sim_exchange.get_in_flight_order(rec.order_id)
         assert order.filled_price == Decimal("49000")
@@ -128,6 +132,7 @@ class TestRunEventsNoLookAhead:
         assert rec.seen == ["snapshot", "t1", "t2", "t3"]
         assert rec.clock_ns == [BASE_NS, same, same, same]
         # t1 and t2 share recv_ts_ns, yet t2 (later in line order) is the first fill source.
+        assert rec.filled_at_placement == Decimal("0")
         assert rec.filled_after["t2"] == Decimal("0.1")
         assert result.orders_filled == 1
 

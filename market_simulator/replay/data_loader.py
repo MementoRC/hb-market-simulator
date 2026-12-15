@@ -117,7 +117,29 @@ def load_order_book_snapshots_csv(path: Path, trading_pair: str = "") -> list[di
 
 
 def _is_bid_side(side: str) -> bool:
-    return side.strip().lower() in ("bid", "buy")
+    """True for bid/buy, False for ask/sell; any other value raises ``ValueError``."""
+    normalized = side.strip().lower()
+    if normalized in ("bid", "buy"):
+        return True
+    if normalized in ("ask", "sell"):
+        return False
+    raise ValueError(f"Invalid order book diff side {side!r}; expected bid, buy, ask or sell")
+
+
+def _diff_quantity(raw: object) -> Decimal:
+    """Parse a diff quantity; negative sizes are rejected (zero deletes the level)."""
+    quantity = Decimal(str(raw))
+    if quantity < 0:
+        raise ValueError(f"Negative order book diff quantity {quantity}; use 0 to delete a level")
+    return quantity
+
+
+def _require_pair(pair: str) -> str:
+    if not pair or not pair.strip():
+        raise ValueError(
+            "Order book diffs need a trading pair: pass trading_pair or add a trading_pair column"
+        )
+    return pair
 
 
 def load_order_book_diffs_csv(path: Path, trading_pair: str = "") -> list[dict]:
@@ -134,7 +156,7 @@ def load_order_book_diffs_csv(path: Path, trading_pair: str = "") -> list[dict]:
         reader = csv.DictReader(f)
         for row in reader:
             ts = float(row["timestamp"])
-            pair = trading_pair or row.get("trading_pair", "")
+            pair = _require_pair(trading_pair or row.get("trading_pair", "") or "")
             group = (ts, pair)
             if group not in rows_by_ts:
                 rows_by_ts[group] = {
@@ -143,7 +165,7 @@ def load_order_book_diffs_csv(path: Path, trading_pair: str = "") -> list[dict]:
                     "bid_diffs": [],
                     "ask_diffs": [],
                 }
-            entry = (Decimal(row["price"]), Decimal(row["quantity"]))
+            entry = (Decimal(row["price"]), _diff_quantity(row["quantity"]))
             key = "bid_diffs" if _is_bid_side(row["side"]) else "ask_diffs"
             rows_by_ts[group][key].append(entry)
 
@@ -160,11 +182,17 @@ def load_order_book_diffs_parquet(path: Path, trading_pair: str = "") -> list[di
     except ImportError as err:
         raise ImportError("pandas is required for Parquet support") from err
 
-    df = pd.read_parquet(path)
+    try:
+        df = pd.read_parquet(path)
+    except ImportError as err:
+        raise ImportError(
+            "A Parquet engine is required to read Parquet files: install pyarrow or fastparquet"
+        ) from err
     rows_by_ts: dict[tuple[float, str], dict] = {}
     for _, row in df.iterrows():
         ts = float(row["timestamp"])
-        pair = trading_pair or str(row.get("trading_pair", ""))
+        raw_pair = row.get("trading_pair", "")
+        pair = _require_pair(trading_pair or ("" if raw_pair is None else str(raw_pair)))
         group = (ts, pair)
         if group not in rows_by_ts:
             rows_by_ts[group] = {
@@ -173,7 +201,7 @@ def load_order_book_diffs_parquet(path: Path, trading_pair: str = "") -> list[di
                 "bid_diffs": [],
                 "ask_diffs": [],
             }
-        entry = (Decimal(str(row["price"])), Decimal(str(row["quantity"])))
+        entry = (Decimal(str(row["price"])), _diff_quantity(row["quantity"]))
         key = "bid_diffs" if _is_bid_side(str(row["side"])) else "ask_diffs"
         rows_by_ts[group][key].append(entry)
 
