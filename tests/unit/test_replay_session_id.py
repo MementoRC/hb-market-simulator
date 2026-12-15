@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from data_type_primitives.order_book import OrderBookEntry
 from data_type_primitives.tape import BookDeltaRecord, BookSnapshotRecord, TapeHeader, TapeWriter
 
@@ -102,13 +103,39 @@ class TestDifferentSession:
         a2 = _write(tmp_path / "a2.tape", [_snap(12, 2)], SID_A)
         source = ReplayDataSource()
         source.add_tape(a1, b1)
-        stats = source.add_tape(a2)
+        with pytest.raises(ValueError, match="concurrent recorders"):
+            source.add_tape(a2)
+
+    def test_concurrent_interleaved_sessions_raise_naming_pair_ids_and_files(self, tmp_path):
+        a1 = _write(tmp_path / "a1.tape", [_snap(1, 1)], SID_A)
+        b1 = _write(tmp_path / "b1.tape", [_snap(10, 1)], SID_B)
+        a2 = _write(tmp_path / "a2.tape", [_snap(12, 2)], SID_A)
+        b2 = _write(tmp_path / "b2.tape", [_snap(14, 2)], SID_B)
+        with pytest.raises(ValueError, match="concurrent recorders") as exc:
+            ReplayDataSource().add_tape(a1, b1, a2, b2)
+        message = str(exc.value)
+        for needle in (PAIR, SID_A, SID_B, "a1.tape", "b2.tape"):
+            assert needle in message
+
+    def test_equal_timestamp_at_session_boundary_raises(self, tmp_path):
+        a = _write(tmp_path / "a.tape", [_snap(1, 1), _snap(5, 2)], SID_A)
+        b = _write(tmp_path / "b.tape", [_snap(5, 1)], SID_B)
+        with pytest.raises(ValueError, match="concurrent recorders"):
+            ReplayDataSource().add_tape(a, b)
+
+    def test_sequential_sessions_with_files_created_out_of_order(self, tmp_path):
+        b = _write(tmp_path / "b.tape", [_snap(10, 1, [(90, 1)], [(91, 2)])], SID_B)
+        a = _write(tmp_path / "a.tape", _FIRST, SID_A)
+        source = ReplayDataSource()
+        stats = source.add_tape(b, a)
         book = SimulatedOrderBook(PAIR)
         for event in source.events():
             apply_replay_event(event, {PAIR: book})
 
         assert stats.session_breaks == 1
-        assert stats.stale_records_dropped == 1
+        assert stats.gaps_total == 0
+        assert stats.stale_records_dropped == 0
+        assert stats.book_resets == 1
         assert book.get_depth(TradeType.BUY, 10) == [(D(90), D(1))]
         assert book.get_depth(TradeType.SELL, 10) == [(D(91), D(2))]
 
@@ -146,3 +173,53 @@ class TestLegacyFallback:
         # Equal non-empty ids would never break; equal empty ids behave as legacy (heuristic).
         stats, _ = _load(tmp_path, _FIRST, [_snap(10, 1)], "", "")
         assert stats.session_breaks == 1
+
+    def test_whitespace_id_is_legacy(self, tmp_path):
+        stats, _ = _load(tmp_path, _FIRST, [_snap(10, 1)], " ", " ")
+        assert stats.session_breaks == 1
+
+    def test_legacy_between_two_ids_uses_heuristic_for_whole_pair(self, tmp_path):
+        a = _write(tmp_path / "a.tape", _FIRST, SID_A)
+        legacy = _write(tmp_path / "l.tape", [_snap(10, 1)])
+        b = _write(tmp_path / "b.tape", [_snap(20, 2)], SID_B)
+        source = ReplayDataSource()
+        stats = source.add_tape(a, legacy, b)
+        # Only the legacy seq restart breaks; B's different id is ignored (seq 2 continues).
+        assert stats.session_breaks == 1
+        assert stats.gaps_total == 0
+
+    def test_mixed_pair_overlapping_ids_does_not_raise(self, tmp_path):
+        a = _write(tmp_path / "a.tape", [_snap(1, 1), _snap(12, 2)], SID_A)
+        legacy = _write(tmp_path / "l.tape", [_snap(5, 3)])
+        b = _write(tmp_path / "b.tape", [_snap(10, 4)], SID_B)
+        stats = ReplayDataSource().add_tape(a, legacy, b)
+        assert stats.session_breaks == 0
+
+
+def _eth(ms, seq):
+    return BookSnapshotRecord(
+        venue="v",
+        trading_pair="ETH-USDT",
+        recv_ts_ns=BASE_NS + ms * MS,
+        seq=seq,
+        bids=_lv([(10, 1)]),
+        asks=_lv([(11, 1)]),
+    )
+
+
+class TestPairsIndependent:
+    def test_session_pair_and_mixed_pair_decided_separately(self, tmp_path):
+        f1 = _write(tmp_path / "f1.tape", [_snap(1, 1), _eth(1, 1)], SID_A)
+        f2 = _write(tmp_path / "f2.tape", [_snap(10, 2)], SID_B)
+        f3 = _write(tmp_path / "f3.tape", [_eth(10, 2)])
+        stats = ReplayDataSource().add_tape(f1, f2, f3)
+        # PAIR: every file has an id, so B's id is a break. ETH: mixed, continuous seq, no event.
+        assert stats.session_breaks == 1
+        assert stats.gaps_total == 0
+
+    def test_overlap_in_mixed_pair_is_ignored_while_session_pair_still_raises(self, tmp_path):
+        f1 = _write(tmp_path / "f1.tape", [_snap(1, 1), _snap(12, 2)], SID_A)
+        f2 = _write(tmp_path / "f2.tape", [_snap(10, 1)], SID_B)
+        f3 = _write(tmp_path / "f3.tape", [_eth(5, 1)])
+        with pytest.raises(ValueError, match=PAIR):
+            ReplayDataSource().add_tape(f1, f2, f3)

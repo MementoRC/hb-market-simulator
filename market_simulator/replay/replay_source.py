@@ -171,16 +171,20 @@ class ReplayDataSource:
         Cross-file continuity: files are ordered by header ``created_ts_ns`` (ties:
         registration order). For each ``(venue, pair, kind)`` stream the next file's first seq is
         compared with the previous file's last seq: ``prev + 1`` is continuous (no event).
-        Session breaks come first from the header ``extra["session_id"]``: a different id for
-        a pair is a recorder restart (``stats.session_breaks``); the same id is never a break
-        (a seq discontinuity is a gap). For legacy tapes (no id on either file) the seq
-        heuristic applies: a first seq of 1 that does not continue the stream is a restart
-        (for a pair's first record in a file, any prior history of the pair qualifies).
-        Anything else, including 0, is a cross-file gap
+        Session rules (one recorder session per pair at a time), decided per pair over ALL
+        tapes registered so far, before any event is produced: if every file containing the
+        pair has a header ``extra["session_id"]`` (blank/whitespace ids are legacy), each id
+        is one session; a later session's first record is a break
+        (``stats.session_breaks``), while the same id is never a break (a seq discontinuity,
+        even a restart at 1, is a gap). Sessions of a pair whose time ranges overlap
+        (ties included) raise ``ValueError`` (concurrent recorders are unsupported); the
+        source is left unchanged. Legacy pairs, and pairs mixing legacy and id files, ignore
+        ids and use the seq heuristic: a first seq of 1 that does not continue the stream is
+        a restart (for a pair's first record in a file, any prior history of the pair
+        qualifies). Anything else, including 0, is a cross-file gap
         (``gap_kind == "seq_cross_file"``, counted in ``stats.gaps``). A break resets the
-        pair's book before the triggering record and starts a new session epoch: records of
-        an older epoch (overlapping files) are dropped (``stats.stale_records_dropped``). A
-        gap resets the book on book streams only.
+        pair's book before the triggering record and starts a new session epoch. A gap
+        resets the book on book streams only.
 
         The returned stats are cumulative over all registered files and are a fresh object
         each call (earlier ones are stale).

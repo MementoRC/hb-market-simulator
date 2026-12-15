@@ -17,12 +17,13 @@ snapshot. Deltas are dropped while the book is invalid; a snapshot re-validates 
 Trade-stream gaps are counted but never invalidate the book.
 
 Session epochs: per ``(venue, pair)`` a session break resets the book before the triggering
-record and starts a new epoch. The primary signal is the tape header ``extra["session_id"]``
-(same id across a recorder process's rotated files; a different id is a break; the same id is
-never a break, a seq discontinuity is then a gap). Legacy tapes (no id, or a mix of legacy and
-id files) fall back to the seq heuristic (seq restarts at 1; see ``_classify``). Records
-tagged with an older epoch (overlapping files of the previous session) are dropped and counted
-in ``stale_records_dropped``; they never touch the book or trigger fills.
+record and starts a new epoch. Rules: one recorder session per pair at a time. If every file
+containing the pair has a header ``extra["session_id"]`` (blank/whitespace = legacy), the pair
+is in session mode: each id is one session (same id across rotated files; a seq discontinuity
+inside a session, including a restart at 1, is a gap, never a break), sessions are ordered by
+time range, and each later session's first record is a break. Sessions whose time ranges
+overlap (ties included) raise ``ValueError``. Legacy pairs, and pairs mixing legacy and id
+files, ignore ids and use the seq heuristic (seq restarts at 1; see ``_classify``).
 """
 
 from __future__ import annotations
@@ -154,6 +155,7 @@ class LoadedTape:
     pairs: frozenset[str] = frozenset()
     book_pairs: frozenset[str] = frozenset()
     session_id: str | None = None
+    path: str = ""
 
 
 _PairKey = tuple[str, str]
@@ -196,9 +198,10 @@ def load_tape(path: str | Path) -> LoadedTape:
     pairs = frozenset(k[1] for k in first)
     book_pairs = frozenset(item.trading_pair for _, item in items if isinstance(item, book_types))
     extra = reader.header.extra
-    session_id = (extra.get(SESSION_ID_KEY) if extra else None) or None
+    raw_id = extra.get(SESSION_ID_KEY) if extra else None
+    session_id = (raw_id.strip() or None) if isinstance(raw_id, str) else None
     return LoadedTape(
-        reader.header.created_ts_ns, items, first, last, pairs, book_pairs, session_id
+        reader.header.created_ts_ns, items, first, last, pairs, book_pairs, session_id, str(path)
     )
 
 
@@ -221,64 +224,155 @@ def _classify(
     return None
 
 
-def _pair_mode(sid: str | None, last_sid: str | None, known: dict[str, int]) -> str:
-    """How a file's session id relates to a pair's previous file.
+_Bounds = dict[tuple[int, int], list[_Boundary]]
 
-    ``"legacy"``: either side lacks an id (heuristics apply); ``"same"``: same recorder
-    session; ``"break"``: a new session; ``"return"``: a session already seen for the pair
-    (an older, overlapping file; its records are stale).
+
+def _session_pairs(tapes: Sequence[LoadedTape]) -> set[_PairKey]:
+    """Pairs whose every file carries a session id (the rest use the legacy seq heuristic)."""
+    ided: dict[_PairKey, bool] = {}
+    for tape in tapes:
+        for key in tape.first:
+            pair = (key[0], key[1])
+            ided[pair] = ided.get(pair, True) and tape.session_id is not None
+    return {pair for pair, ok in ided.items() if ok}
+
+
+def _pair_first(tape: LoadedTape, pair: _PairKey) -> tuple[_StreamKey, int, int]:
+    """``(stream key, seq, position)`` of the pair's first record in a file (by position)."""
+    key, (seq, pos) = min(
+        ((k, v) for k, v in tape.first.items() if (k[0], k[1]) == pair), key=lambda kv: kv[1][1]
+    )
+    return key, seq, pos
+
+
+def _session_order(tapes: Sequence[LoadedTape], pair: _PairKey) -> list[str]:
+    """Session ids of a pair ordered by start; ``ValueError`` if two sessions overlap.
+
+    A session's range is the min/max effective merge ts of the pair's records over its files.
+    The effective ts (not raw ``recv_ts_ns``) is what the merge orders by, so disjoint ranges
+    guarantee every record of an earlier session merges before any record of a later one.
     """
-    if sid is None or last_sid is None:
-        return "legacy"
-    if sid == last_sid:
-        return "same"
-    return "return" if sid in known else "break"
+    ranges: dict[str, tuple[int, int]] = {}
+    files: dict[str, list[str]] = {}
+    for tape in tapes:
+        if pair not in {(k[0], k[1]) for k in tape.first}:
+            continue
+        effs = [
+            eff
+            for eff, item in tape.items
+            if not isinstance(item, TapeGap) and (item.venue, item.trading_pair) == pair
+        ]
+        sid = cast("str", tape.session_id)
+        lo, hi = ranges.get(sid, (min(effs), max(effs)))
+        ranges[sid] = (min(lo, min(effs)), max(hi, max(effs)))
+        files.setdefault(sid, []).append(tape.path)
+    order = sorted(ranges, key=lambda s: ranges[s])
+    prev: str | None = None
+    for sid in order:
+        if prev is not None and ranges[sid][0] <= ranges[prev][1]:
+            raise ValueError(
+                f"Overlapping recorder sessions for {pair[0]} {pair[1]}: session {prev!r} "
+                f"({', '.join(files[prev])}) and session {sid!r} ({', '.join(files[sid])}) "
+                f"overlap in time; concurrent recorders on one pair are unsupported"
+            )
+        if prev is None or ranges[sid][1] > ranges[prev][1]:
+            prev = sid
+    return order
+
+
+def _session_boundaries(
+    tapes: Sequence[LoadedTape],
+    pair: _PairKey,
+    out: _Bounds,
+    starts: dict[int, dict[_PairKey, int]],
+) -> None:
+    """Session-mode pair: epochs by session order; a break only at a later session's start."""
+    order = _session_order(tapes, pair)
+    epoch_of = {sid: n for n, sid in enumerate(order)}
+    idxs = [i for i, t in enumerate(tapes) if any((k[0], k[1]) == pair for k in t.first)]
+    first_eff = {i: (tapes[i].items[_pair_first(tapes[i], pair)[2]][0], i) for i in idxs}
+    break_file: dict[str, int] = {}
+    for i in idxs:
+        sid = cast("str", tapes[i].session_id)
+        if sid not in break_file or first_eff[i] < first_eff[break_file[sid]]:
+            break_file[sid] = i
+
+    def _order(n: int) -> tuple[int, int, int]:
+        return epoch_of[cast("str", tapes[n].session_id)], tapes[n].created_ts_ns, n
+
+    last: dict[_StreamKey, tuple[int, int]] = {}
+    for i in sorted(idxs, key=_order):
+        tape = tapes[i]
+        sid = cast("str", tape.session_id)
+        cur = epoch_of[sid]
+        starts[i][pair] = cur
+        first_key, first_seq, first_pos = _pair_first(tape, pair)
+        if cur > 0 and break_file[sid] == i:
+            out.setdefault((i, first_pos), []).append(
+                _Boundary(
+                    first_key[0],
+                    first_key[1],
+                    first_key[2],
+                    1,
+                    first_seq,
+                    tape.items[first_pos][1].recv_ts_ns,
+                    session_break=True,
+                    epoch=cur,
+                )
+            )
+        for key, (seq, pos) in sorted(tape.first.items(), key=lambda kv: kv[1][1]):
+            if (key[0], key[1]) != pair:
+                continue
+            prev = last.get(key)
+            if _classify(seq, prev, cur, first_of_pair=False, seen=False) is None:
+                continue
+            out.setdefault((i, pos), []).append(
+                _Boundary(
+                    key[0],
+                    key[1],
+                    key[2],
+                    cast("tuple[int, int]", prev)[0] + 1,
+                    seq,
+                    tape.items[pos][1].recv_ts_ns,
+                    session_break=False,
+                    epoch=cur,
+                )
+            )
+        for key, last_seq in tape.last.items():
+            if (key[0], key[1]) == pair:
+                last[key] = (last_seq, cur)
 
 
 def _boundaries(
     tapes: Sequence[LoadedTape],
-) -> tuple[dict[tuple[int, int], list[_Boundary]], dict[int, dict[_PairKey, int]]]:
+) -> tuple[_Bounds, dict[int, dict[_PairKey, int]]]:
     """Cross-file seq checks and session epochs.
 
-    Files are ordered by header ``created_ts_ns`` (then registration). Returns the boundaries
-    keyed by ``(file, position)`` and each file's starting epoch per pair.
+    Pairs where every file has a session id use session mode (epochs from session order; see
+    ``_session_boundaries``; overlapping sessions raise ``ValueError``). All other pairs use
+    the seq heuristic over files ordered by header ``created_ts_ns`` (then registration).
+    Returns the boundaries keyed by ``(file, position)`` and each file's starting epoch per
+    pair.
     """
+    session_pairs = _session_pairs(tapes)
     epoch: dict[_PairKey, int] = {}
     last: dict[_StreamKey, tuple[int, int]] = {}
     seen: set[_PairKey] = set()
-    last_session: dict[_PairKey, str | None] = {}
-    sessions: dict[_PairKey, dict[str, int]] = {}
-    out: dict[tuple[int, int], list[_Boundary]] = {}
+    out: _Bounds = {}
     starts: dict[int, dict[_PairKey, int]] = {}
     for i in sorted(range(len(tapes)), key=lambda n: (tapes[n].created_ts_ns, n)):
         tape = tapes[i]
-        sid = tape.session_id
         starts[i] = dict(epoch)
-        modes: dict[_PairKey, str] = {}
+        firsts: set[_PairKey] = set()
         for key, (seq, pos) in sorted(tape.first.items(), key=lambda kv: kv[1][1]):
             pair = (key[0], key[1])
-            first_of_pair = pair not in modes
-            if first_of_pair:
-                modes[pair] = _pair_mode(sid, last_session.get(pair), sessions.get(pair, {}))
-            mode = modes[pair]
-            if mode == "return":
-                # Older session of the pair resurfacing: keep its epoch so it is dropped as stale.
-                starts[i][pair] = sessions[pair][cast("str", sid)]
+            first_of_pair = pair not in firsts
+            firsts.add(pair)
+            if pair in session_pairs:
                 continue
             prev = last.get(key)
             cur = epoch.get(pair, 0)
-            if mode == "break" and first_of_pair:
-                verdict: str | None = "break"
-            else:
-                verdict = _classify(
-                    seq,
-                    prev,
-                    cur,
-                    first_of_pair=first_of_pair and mode == "legacy",
-                    seen=pair in seen,
-                )
-                if verdict == "break" and mode != "legacy":
-                    verdict = "gap"  # same recorder session: a seq restart is never a break
+            verdict = _classify(seq, prev, cur, first_of_pair=first_of_pair, seen=pair in seen)
             if verdict is None:
                 continue
             is_break = verdict == "break"
@@ -299,15 +393,11 @@ def _boundaries(
             )
         for key, last_seq in tape.last.items():
             pair = (key[0], key[1])
-            if modes[pair] != "return":
+            if pair not in session_pairs:
                 last[key] = (last_seq, epoch.get(pair, 0))
-            seen.add(pair)
-        for pair, mode in modes.items():
-            if mode == "return":
-                continue
-            last_session[pair] = sid
-            if sid is not None:
-                sessions.setdefault(pair, {}).setdefault(sid, epoch.get(pair, 0))
+                seen.add(pair)
+    for pair in sorted(session_pairs):
+        _session_boundaries(tapes, pair, out, starts)
     return out, starts
 
 
@@ -435,13 +525,27 @@ def replay_events(
     """Merge already-loaded tapes by effective ts and apply book validity over the merge.
 
     Merge key: ``(effective ns, file registration order, position in file)``. Gap detection
-    is per file (done at load); cross-file seq continuity is checked between consecutive
-    files ordered by header ``created_ts_ns`` (see ``ReplayDataSource.add_tape``). Session
-    breaks are detected from the header ``session_id`` (primary); the seq heuristic is the
-    fallback for legacy tapes.
+    is per file (done at load). Session rules per ``(venue, pair)``, decided over ALL given
+    tapes before any event is produced: when every file with the pair has a header
+    ``session_id`` (blank = legacy), each id is one recorder session; a different id is a
+    break, the same id never is (a seq discontinuity is a gap), and sessions whose time
+    ranges overlap (ties included) raise ``ValueError`` (one recorder session per pair at a
+    time). Otherwise (legacy or mixed) the seq heuristic applies, with cross-file continuity
+    checked over files ordered by header ``created_ts_ns`` (see ``ReplayDataSource.add_tape``).
+
+    Validation is eager: ``ValueError`` is raised by this call, not on first iteration.
     """
-    replayer = _Replayer(stats if stats is not None else TapeReplayStats())
     bounds, starts = _boundaries(tapes)
+    return _replay_merged(tapes, bounds, starts, stats if stats is not None else TapeReplayStats())
+
+
+def _replay_merged(
+    tapes: Sequence[LoadedTape],
+    bounds: _Bounds,
+    starts: dict[int, dict[_PairKey, int]],
+    stats: TapeReplayStats,
+) -> Iterator[ReplayEvent]:
+    replayer = _Replayer(stats)
     merged = heapq.merge(
         *(_keyed(i, t, bounds, starts[i]) for i, t in enumerate(tapes)), key=lambda x: x[:4]
     )
