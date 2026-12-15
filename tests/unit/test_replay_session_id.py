@@ -11,6 +11,7 @@ from data_type_primitives.tape import BookDeltaRecord, BookSnapshotRecord, TapeH
 
 from market_simulator.core.types import TradeType
 from market_simulator.replay.replay_source import ReplayDataSource, apply_replay_event
+from market_simulator.replay.tape_adapter import load_tape, replay_events
 from market_simulator.simulator.order_book import SimulatedOrderBook
 
 D = Decimal
@@ -223,3 +224,57 @@ class TestPairsIndependent:
         f3 = _write(tmp_path / "f3.tape", [_eth(5, 1)])
         with pytest.raises(ValueError, match=PAIR):
             ReplayDataSource().add_tape(f1, f2, f3)
+
+
+class TestReviewFixes:
+    def test_m1_same_session_continuity_follows_merge_order_not_header_time(self, tmp_path):
+        # Y is created first (older header) but holds the later records.
+        y = _write(tmp_path / "y.tape", [_delta(20, 2, [(100, 8)])], SID_A)
+        x = _write(tmp_path / "x.tape", [_snap(10, 1), _delta(11, 1, [(100, 7)])], SID_A)
+        source = ReplayDataSource()
+        source.add_tape(x)
+        stats = source.add_tape(y)
+        events = list(source.events())
+        assert stats.gaps_total == 0
+        assert stats.book_resets == 0
+        assert stats.deltas == 2
+        assert len(events) == 3
+
+    def test_m1b_interleaved_same_session_files_report_gap_without_raising(self, tmp_path):
+        y = _write(tmp_path / "y.tape", [_delta(20, 2, [(100, 8)]), _delta(25, 4)], SID_A)
+        x = _write(
+            tmp_path / "x.tape", [_snap(10, 1), _delta(11, 1), _delta(30, 3, [(100, 9)])], SID_A
+        )
+        source = ReplayDataSource()
+        source.add_tape(x)
+        stats = source.add_tape(y)
+        list(source.events())
+        assert stats.session_breaks == 0
+        assert stats.gaps_total >= 1
+        assert "seq_cross_file" in {g.gap_kind for g in stats.gaps}
+
+    def test_m2_replay_events_snapshots_tapes_at_call_time(self, tmp_path):
+        a = load_tape(_write(tmp_path / "a.tape", [_snap(1, 1)], SID_A))
+        b = load_tape(_write(tmp_path / "b.tape", [_snap(10, 1)], SID_B))
+        tapes = [a]
+        events = replay_events(tapes)
+        tapes.append(b)
+        assert len(list(events)) == 1
+
+    def test_l1_ids_differing_only_by_whitespace_are_distinct_sessions(self, tmp_path):
+        a = load_tape(_write(tmp_path / "a.tape", [_snap(1, 1), _snap(12, 2)], "A"))
+        b = load_tape(_write(tmp_path / "b.tape", [_snap(10, 1)], " A "))
+        assert a.session_id == "A"
+        assert b.session_id == " A "
+        with pytest.raises(ValueError, match="concurrent recorders"):
+            replay_events([a, b])
+
+    def test_l2_pair_eff_range_is_min_max_per_pair(self, tmp_path):
+        path = _write(
+            tmp_path / "a.tape", [_snap(5, 1), _eth(3, 1), _snap(9, 2), _eth(20, 2)], SID_A
+        )
+        tape = load_tape(path)
+        assert tape.pair_eff_range == {
+            ("v", PAIR): (BASE_NS + 5 * MS, BASE_NS + 9 * MS),
+            ("v", "ETH-USDT"): (BASE_NS + 5 * MS, BASE_NS + 20 * MS),
+        }

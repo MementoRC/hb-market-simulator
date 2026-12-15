@@ -156,6 +156,7 @@ class LoadedTape:
     book_pairs: frozenset[str] = frozenset()
     session_id: str | None = None
     path: str = ""
+    pair_eff_range: dict[tuple[str, str], tuple[int, int]] = field(default_factory=dict)
 
 
 _PairKey = tuple[str, str]
@@ -184,12 +185,16 @@ def load_tape(path: str | Path) -> LoadedTape:
     items: list[tuple[int, TapeRecord | TapeGap]] = []
     first: dict[_StreamKey, tuple[int, int]] = {}
     last: dict[_StreamKey, int] = {}
+    eff_range: dict[_PairKey, tuple[int, int]] = {}
     eff: int | None = None
     for item in reader.read(emit_gaps=True):
         if isinstance(item, TapeGap):
             items.append((item.recv_ts_ns if eff is None else max(eff, item.recv_ts_ns), item))
             continue
         eff = item.recv_ts_ns if eff is None else max(eff, item.recv_ts_ns)
+        pair_key = (item.venue, item.trading_pair)
+        lo, hi = eff_range.get(pair_key, (eff, eff))
+        eff_range[pair_key] = (min(lo, eff), max(hi, eff))
         key = item.stream_key
         first.setdefault(key, (item.seq, len(items)))
         last[key] = item.seq
@@ -199,9 +204,17 @@ def load_tape(path: str | Path) -> LoadedTape:
     book_pairs = frozenset(item.trading_pair for _, item in items if isinstance(item, book_types))
     extra = reader.header.extra
     raw_id = extra.get(SESSION_ID_KEY) if extra else None
-    session_id = (raw_id.strip() or None) if isinstance(raw_id, str) else None
+    session_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else None
     return LoadedTape(
-        reader.header.created_ts_ns, items, first, last, pairs, book_pairs, session_id, str(path)
+        reader.header.created_ts_ns,
+        items,
+        first,
+        last,
+        pairs,
+        book_pairs,
+        session_id,
+        str(path),
+        eff_range,
     )
 
 
@@ -255,16 +268,12 @@ def _session_order(tapes: Sequence[LoadedTape], pair: _PairKey) -> list[str]:
     ranges: dict[str, tuple[int, int]] = {}
     files: dict[str, list[str]] = {}
     for tape in tapes:
-        if pair not in {(k[0], k[1]) for k in tape.first}:
+        if pair not in tape.pair_eff_range:
             continue
-        effs = [
-            eff
-            for eff, item in tape.items
-            if not isinstance(item, TapeGap) and (item.venue, item.trading_pair) == pair
-        ]
+        t_lo, t_hi = tape.pair_eff_range[pair]
         sid = cast("str", tape.session_id)
-        lo, hi = ranges.get(sid, (min(effs), max(effs)))
-        ranges[sid] = (min(lo, min(effs)), max(hi, max(effs)))
+        lo, hi = ranges.get(sid, (t_lo, t_hi))
+        ranges[sid] = (min(lo, t_lo), max(hi, t_hi))
         files.setdefault(sid, []).append(tape.path)
     order = sorted(ranges, key=lambda s: ranges[s])
     prev: str | None = None
@@ -298,7 +307,8 @@ def _session_boundaries(
             break_file[sid] = i
 
     def _order(n: int) -> tuple[int, int, int]:
-        return epoch_of[cast("str", tapes[n].session_id)], tapes[n].created_ts_ns, n
+        # Continuity is checked in merge order: by the pair's min effective ts, not header time.
+        return epoch_of[cast("str", tapes[n].session_id)], tapes[n].pair_eff_range[pair][0], n
 
     last: dict[_StreamKey, tuple[int, int]] = {}
     for i in sorted(idxs, key=_order):
@@ -535,6 +545,7 @@ def replay_events(
 
     Validation is eager: ``ValueError`` is raised by this call, not on first iteration.
     """
+    tapes = tuple(tapes)
     bounds, starts = _boundaries(tapes)
     return _replay_merged(tapes, bounds, starts, stats if stats is not None else TapeReplayStats())
 
