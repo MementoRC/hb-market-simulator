@@ -445,3 +445,86 @@ class TestMergeOrderContinuity:
         assert (stats.snapshots, stats.deltas, stats.deltas_dropped) == (1, 3, 0)
         assert len(events) == 4
         assert [e.data["seq"] for e in events] == [1, 2, 4, 3]
+
+
+def _vs(record, venue_seq):
+    return record.model_copy(update={"venue_seq": venue_seq})
+
+
+def _kinds(stats):
+    return [(g.gap_kind, g.record_kind, g.expected, g.got) for g in stats.gaps]
+
+
+class TestMergeOrderVenueSeq:
+    def test_interleaved_files_continuous_in_merge_order_no_gap(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_vs(_snap(5, 1), 100), _vs(_delta(10, 2, [(100, 6)]), 101), _vs(_delta(30, 4), 103)],
+            SID_A,
+        )
+        b = _write(tmp_path / "b.tape", [_vs(_delta(20, 3, [(100, 7)]), 102)], SID_A)
+        stats, _ = _run(ReplayDataSource(), a, b)
+        assert (stats.gaps_total, stats.book_resets) == (0, 0)
+        assert (stats.deltas, stats.deltas_dropped) == (3, 0)
+
+    def test_real_venue_seq_gap_in_merge_order_reports_once_and_invalidates(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_vs(_snap(5, 1), 100), _vs(_delta(10, 2, [(100, 6)]), 101)],
+            SID_A,
+        )
+        b = _write(tmp_path / "b.tape", [_vs(_delta(20, 3, [(100, 7)]), 103)], SID_A)
+        stats, _ = _run(ReplayDataSource(), a, b)
+        assert _kinds(stats) == [("venue_seq", "book_delta", 102, 103)]
+        assert (stats.book_resets, stats.deltas, stats.deltas_dropped) == (1, 1, 1)
+
+    def test_snapshot_rebaselines_and_missing_venue_seq_clears_baseline(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [
+                _vs(_snap(1, 1), 100),
+                _vs(_delta(2, 1, [(100, 6)]), 101),
+                _vs(_snap(3, 2), 500),
+                _vs(_delta(4, 2, [(100, 7)]), 501),
+                _vs(_delta(5, 3, [(100, 8)]), None),
+                _vs(_delta(6, 4, [(100, 9)]), 900),
+            ],
+            SID_A,
+        )
+        stats, _ = _run(ReplayDataSource(), a)
+        assert stats.gaps_total == 0
+        assert (stats.book_resets, stats.deltas_dropped) == (0, 0)
+
+    def test_new_epoch_starts_fresh_venue_seq_baseline(self, tmp_path):
+        a = _write(tmp_path / "a.tape", [_vs(_snap(1, 1), 100), _vs(_delta(2, 2), 101)], SID_A)
+        b = _write(tmp_path / "b.tape", [_vs(_snap(10, 3), 7), _vs(_delta(11, 4), 8)], SID_B)
+        stats, _ = _run(ReplayDataSource(), a, b)
+        assert stats.gaps_total == 0
+        assert stats.session_breaks == 1
+
+    def test_legacy_pair_keeps_reader_venue_seq_gap(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_vs(_snap(5, 1), 100), _vs(_delta(10, 2, [(100, 6)]), 101), _vs(_delta(30, 3), 103)],
+        )
+        stats, _ = _run(ReplayDataSource(), a)
+        assert _kinds(stats) == [("venue_seq", "book_delta", 102, 103)]
+        assert stats.book_resets == 1
+
+    def test_out_of_order_stays_per_file_reader_gap_for_session_pair(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_snap(5, 1), _delta(30, 2, [(100, 6)]), _delta(20, 3, [(100, 7)])],
+            SID_A,
+        )
+        stats, _ = _run(ReplayDataSource(), a)
+        assert _kinds(stats) == [
+            ("out_of_order", "book_delta", BASE_NS + 30 * MS, BASE_NS + 20 * MS)
+        ]
+        assert stats.book_resets == 1
+
+    def test_cross_file_interleave_is_not_out_of_order(self, tmp_path):
+        a = _write(tmp_path / "a.tape", [_snap(5, 1), _delta(30, 3, [(100, 7)])], SID_A)
+        b = _write(tmp_path / "b.tape", [_delta(20, 2, [(100, 6)])], SID_A)
+        stats, _ = _run(ReplayDataSource(), a, b)
+        assert stats.gaps_by_gap_kind["out_of_order"] == 0

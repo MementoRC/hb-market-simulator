@@ -171,7 +171,11 @@ class ReplayDataSource:
         Cross-file continuity for legacy/mixed pairs follows header ``created_ts_ns`` order
         (ties: registration order). Session-mode continuity is instead checked in merge order
         per ``(venue, pair, kind)`` stream within a session: a seq that is not previous + 1
-        after the file changes is a ``seq_cross_file`` gap. For legacy/mixed pairs, for each
+        after the file changes is a ``seq_cross_file`` gap; a same-file transition is also
+        checked in merge order and reported as ``seq``. ``venue_seq`` is likewise checked in
+        merge order per ``(venue, pair, epoch)`` (the reader's rule: snapshots re-baseline, a
+        missing ``venue_seq`` clears the baseline). ``out_of_order`` stays the reader's
+        per-file check. For legacy/mixed pairs, for each
         ``(venue, pair, kind)`` stream the next file's first seq is
         compared with the previous file's last seq: ``prev + 1`` is continuous (no event).
         Session rules (one recorder session per pair at a time), decided per pair over ALL

@@ -355,6 +355,7 @@ class _SessionContinuity:
     def __init__(self, session_pairs: frozenset[_PairKey]) -> None:
         self.session_pairs = session_pairs
         self.prev: dict[tuple[str, str, str, int], tuple[int, int]] = {}
+        self.last_vseq: dict[tuple[str, str, int], int] = {}
 
     def check(self, item: TapeRecord, file_idx: int, epoch: int) -> _Boundary | None:
         """Return a gap boundary when seq is not the merged predecessor's + 1.
@@ -379,6 +380,38 @@ class _SessionContinuity:
             session_break=False,
             epoch=epoch,
             gap_kind="seq" if prev[1] == file_idx else "seq_cross_file",
+        )
+
+    def check_venue_seq(self, item: TapeRecord, epoch: int) -> _Boundary | None:
+        """Return a ``venue_seq`` gap boundary using the reader's rule on merge-order predecessors.
+
+        Per ``(venue, pair, epoch)`` across snapshots and deltas: a delta must carry the previous
+        book record's ``venue_seq`` + 1; a snapshot never gaps and re-baselines; a delta with no
+        baseline is unchecked; a book record without ``venue_seq`` clears the baseline.
+        """
+        if (item.venue, item.trading_pair) not in self.session_pairs:
+            return None
+        if item.kind not in ("book_snapshot", "book_delta"):
+            return None
+        key = (item.venue, item.trading_pair, epoch)
+        vseq = item.venue_seq
+        if vseq is None:
+            self.last_vseq.pop(key, None)
+            return None
+        last = self.last_vseq.get(key)
+        self.last_vseq[key] = vseq
+        if item.kind != "book_delta" or last is None or vseq == last + 1:
+            return None
+        return _Boundary(
+            item.venue,
+            item.trading_pair,
+            item.kind,
+            last + 1,
+            vseq,
+            item.recv_ts_ns,
+            session_break=False,
+            epoch=epoch,
+            gap_kind="venue_seq",
         )
 
 
@@ -598,8 +631,12 @@ def _replay_merged(
             yield from replayer.boundary(item, eff)
         elif isinstance(item, TapeGap):
             # Session-mode seq continuity is single-sourced from the merged predecessor
-            # (``_SessionContinuity``); other reader gap kinds (venue_seq, out_of_order) stay.
-            if item.gap_kind == "seq" and (item.venue, item.trading_pair) in session_pairs:
+            # (``_SessionContinuity``), as is venue_seq (reader checks it per file only);
+            # out_of_order stays: it is a per-file recorder-delivery anomaly.
+            if (
+                item.gap_kind in ("seq", "venue_seq")
+                and (item.venue, item.trading_pair) in session_pairs
+            ):
                 continue
             yield from replayer.gap(item, eff, epoch)
         else:
@@ -607,6 +644,9 @@ def _replay_merged(
             cross = continuity.check(record, file_idx, epoch)
             if cross is not None:
                 yield from replayer.boundary(cross, eff)
+            vgap = continuity.check_venue_seq(record, epoch)
+            if vgap is not None:
+                yield from replayer.boundary(vgap, eff)
             yield from replayer.record(record, eff, epoch)
 
 
