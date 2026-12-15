@@ -369,6 +369,73 @@ class TestMergeOrderContinuity:
         assert len(list(replay_events(built, stats))) == 3
         assert stats.session_breaks == 1
 
+    def test_interleaved_continuous_merge_has_no_reader_gap(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_snap(5, 1), _delta(10, 1, [(100, 6)]), _delta(30, 3, [(100, 8)])],
+            SID_A,
+        )
+        b = _write(tmp_path / "b.tape", [_delta(20, 2, [(100, 7)])], SID_A)
+        stats, _ = _run(ReplayDataSource(), a, b)
+        assert (stats.gaps_total, stats.book_resets, stats.session_breaks) == (0, 0, 0)
+        assert (stats.deltas, stats.deltas_dropped) == (3, 0)
+
+    def test_interleaved_duplicate_seq_reports_each_gap_once(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_snap(5, 1), _delta(10, 1, [(100, 6)]), _delta(30, 3, [(100, 8)])],
+            SID_A,
+        )
+        b = _write(tmp_path / "b.tape", [_delta(20, 1, [(100, 7)])], SID_A)
+        stats, _ = _run(ReplayDataSource(), a, b)
+        assert [(g.gap_kind, g.expected, g.got) for g in stats.gaps] == [
+            ("seq_cross_file", 2, 1),
+            ("seq_cross_file", 2, 3),
+        ]
+        assert [g.recv_ts_ns for g in stats.gaps] == [BASE_NS + n * MS for n in (20, 30)]
+        assert stats.book_resets == 1
+
+    def test_session_within_file_gap_reported_exactly_once(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_snap(5, 1), _delta(10, 1, [(100, 6)]), _delta(30, 3, [(100, 8)])],
+            SID_A,
+        )
+        stats, _ = _run(ReplayDataSource(), a)
+        assert [(g.gap_kind, g.expected, g.got) for g in stats.gaps] == [("seq", 2, 3)]
+        assert stats.gaps[0].recv_ts_ns == BASE_NS + 30 * MS
+        assert (stats.book_resets, stats.deltas, stats.deltas_dropped) == (1, 1, 1)
+
+    def test_legacy_within_file_gap_keeps_reader_gap(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_snap(5, 1), _delta(10, 1, [(100, 6)]), _delta(30, 3, [(100, 8)])],
+        )
+        stats, _ = _run(ReplayDataSource(), a)
+        assert [(g.gap_kind, g.expected, g.got) for g in stats.gaps] == [("seq", 2, 3)]
+        assert stats.book_resets == 1
+
+    def test_directly_built_blank_session_id_is_legacy(self, tmp_path):
+        built = []
+        for name, ms in (("a", 1), ("b", 10)):
+            loaded = load_tape(_write(tmp_path / f"{name}.tape", [_snap(ms, 1 + (ms > 1))]))
+            built.append(
+                LoadedTape(
+                    loaded.created_ts_ns,
+                    loaded.items,
+                    loaded.first,
+                    loaded.last,
+                    loaded.pairs,
+                    loaded.book_pairs,
+                    "  ",
+                    loaded.path,
+                )
+            )
+        assert [t.session_id for t in built] == [None, None]
+        stats = TapeReplayStats()
+        list(replay_events(built, stats))
+        assert (stats.session_breaks, stats.gaps_total) == (0, 0)
+
     def test_legacy_pair_interleaved_files_stats_unchanged(self, tmp_path):
         x = _write(tmp_path / "x.tape", [_snap(1, 1), _delta(2, 2), _delta(30, 3)])
         y = _write(tmp_path / "y.tape", [_delta(20, 4)])

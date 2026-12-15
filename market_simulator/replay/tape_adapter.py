@@ -165,7 +165,9 @@ class LoadedTape:
     pair_eff_range: dict[tuple[str, str], tuple[int, int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Derive per-pair effective ranges from ``items`` when not supplied."""
+        """Normalize a blank session id to ``None``; derive pair ranges when not supplied."""
+        if self.session_id is not None and not self.session_id.strip():
+            self.session_id = None
         if self.pair_eff_range:
             return
         for eff, item in self.items:
@@ -194,6 +196,7 @@ class _Boundary:
     recv_ts_ns: int
     session_break: bool
     epoch: int
+    gap_kind: str = "seq_cross_file"
 
 
 def load_tape(path: str | Path) -> LoadedTape:
@@ -354,13 +357,17 @@ class _SessionContinuity:
         self.prev: dict[tuple[str, str, str, int], tuple[int, int]] = {}
 
     def check(self, item: TapeRecord, file_idx: int, epoch: int) -> _Boundary | None:
-        """Return a ``seq_cross_file`` boundary when the file changes and seq is not prev+1."""
+        """Return a gap boundary when seq is not the merged predecessor's + 1.
+
+        The kind is ``seq_cross_file`` when the file differs from the predecessor's, else
+        ``seq`` (the reader's within-file kind, which is suppressed for session-mode pairs).
+        """
         if (item.venue, item.trading_pair) not in self.session_pairs:
             return None
         key = (item.venue, item.trading_pair, item.stream_key[2], epoch)
         prev = self.prev.get(key)
         self.prev[key] = (item.seq, file_idx)
-        if prev is None or prev[1] == file_idx or item.seq == prev[0] + 1:
+        if prev is None or item.seq == prev[0] + 1:
             return None
         return _Boundary(
             item.venue,
@@ -371,6 +378,7 @@ class _SessionContinuity:
             item.recv_ts_ns,
             session_break=False,
             epoch=epoch,
+            gap_kind="seq" if prev[1] == file_idx else "seq_cross_file",
         )
 
 
@@ -491,7 +499,7 @@ class _Replayer:
                     b.venue,
                     b.trading_pair,
                     b.record_kind,
-                    cast("Any", "seq_cross_file"),
+                    cast("Any", b.gap_kind),
                     b.expected,
                     b.got,
                     b.recv_ts_ns,
@@ -589,6 +597,10 @@ def _replay_merged(
         if isinstance(item, _Boundary):
             yield from replayer.boundary(item, eff)
         elif isinstance(item, TapeGap):
+            # Session-mode seq continuity is single-sourced from the merged predecessor
+            # (``_SessionContinuity``); other reader gap kinds (venue_seq, out_of_order) stay.
+            if item.gap_kind == "seq" and (item.venue, item.trading_pair) in session_pairs:
+                continue
             yield from replayer.gap(item, eff, epoch)
         else:
             record = cast("TapeRecord", item)
