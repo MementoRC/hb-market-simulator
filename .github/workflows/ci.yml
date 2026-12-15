@@ -17,7 +17,7 @@ permissions: {}
 
 jobs:
   ci:
-    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-ci.yml@5bf949a4e26ca7fda03ac5379b1a941b2f62624a # v5.2.0
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-ci.yml@da66bc8b6676aaf1da0ece0087d2bd15fb5d87ee # v5.5.0
     permissions:
       contents: read
       actions: read
@@ -50,19 +50,6 @@ jobs:
             exit 1
           fi
           echo "Security scanning passed"
-
-  branch-policy:
-    name: "Branch Policy"
-    runs-on: ubuntu-latest
-    permissions: {}
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
-    steps:
-      - name: Check source branch
-        run: |
-          if [ "${{ github.head_ref }}" != "development" ]; then
-            echo "PRs to main must come from development branch"
-            exit 1
-          fi
 
   ci-success:
     name: "CI Success"
