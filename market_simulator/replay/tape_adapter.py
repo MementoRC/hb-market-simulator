@@ -24,6 +24,12 @@ inside a session, including a restart at 1, is a gap, never a break), sessions a
 time range, and each later session's first record is a break. Sessions whose time ranges
 overlap (ties included) raise ``ValueError``. Legacy pairs, and pairs mixing legacy and id
 files, ignore ids and use the seq heuristic (seq restarts at 1; see ``_classify``).
+Tapes written by hb-market-recorder >= 0.1.2 carry ``header.extra["session_id"]``; older tapes
+have no such key and take the legacy path.
+
+Session-mode cross-file seq continuity is checked in final merge order per
+``(venue, pair, kind, epoch)`` stream (``_SessionContinuity``): when the file changes and seq
+is not previous + 1, a ``seq_cross_file`` gap is reported before the record.
 """
 
 from __future__ import annotations
@@ -157,6 +163,17 @@ class LoadedTape:
     session_id: str | None = None
     path: str = ""
     pair_eff_range: dict[tuple[str, str], tuple[int, int]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Derive per-pair effective ranges from ``items`` when not supplied."""
+        if self.pair_eff_range:
+            return
+        for eff, item in self.items:
+            if isinstance(item, TapeGap):
+                continue
+            pair_key = (item.venue, item.trading_pair)
+            lo, hi = self.pair_eff_range.get(pair_key, (eff, eff))
+            self.pair_eff_range[pair_key] = (min(lo, eff), max(hi, eff))
 
 
 _PairKey = tuple[str, str]
@@ -306,12 +323,9 @@ def _session_boundaries(
         if sid not in break_file or first_eff[i] < first_eff[break_file[sid]]:
             break_file[sid] = i
 
-    def _order(n: int) -> tuple[int, int, int]:
-        # Continuity is checked in merge order: by the pair's min effective ts, not header time.
-        return epoch_of[cast("str", tapes[n].session_id)], tapes[n].pair_eff_range[pair][0], n
-
-    last: dict[_StreamKey, tuple[int, int]] = {}
-    for i in sorted(idxs, key=_order):
+    # Cross-file continuity is NOT precomputed here: it is checked in actual merge order
+    # (see ``_SessionContinuity``).
+    for i in idxs:
         tape = tapes[i]
         sid = cast("str", tape.session_id)
         cur = epoch_of[sid]
@@ -330,32 +344,39 @@ def _session_boundaries(
                     epoch=cur,
                 )
             )
-        for key, (seq, pos) in sorted(tape.first.items(), key=lambda kv: kv[1][1]):
-            if (key[0], key[1]) != pair:
-                continue
-            prev = last.get(key)
-            if _classify(seq, prev, cur, first_of_pair=False, seen=False) is None:
-                continue
-            out.setdefault((i, pos), []).append(
-                _Boundary(
-                    key[0],
-                    key[1],
-                    key[2],
-                    cast("tuple[int, int]", prev)[0] + 1,
-                    seq,
-                    tape.items[pos][1].recv_ts_ns,
-                    session_break=False,
-                    epoch=cur,
-                )
-            )
-        for key, last_seq in tape.last.items():
-            if (key[0], key[1]) == pair:
-                last[key] = (last_seq, cur)
+
+
+class _SessionContinuity:
+    """Cross-file seq continuity for session-mode pairs, checked in final merge order."""
+
+    def __init__(self, session_pairs: frozenset[_PairKey]) -> None:
+        self.session_pairs = session_pairs
+        self.prev: dict[tuple[str, str, str, int], tuple[int, int]] = {}
+
+    def check(self, item: TapeRecord, file_idx: int, epoch: int) -> _Boundary | None:
+        """Return a ``seq_cross_file`` boundary when the file changes and seq is not prev+1."""
+        if (item.venue, item.trading_pair) not in self.session_pairs:
+            return None
+        key = (item.venue, item.trading_pair, item.stream_key[2], epoch)
+        prev = self.prev.get(key)
+        self.prev[key] = (item.seq, file_idx)
+        if prev is None or prev[1] == file_idx or item.seq == prev[0] + 1:
+            return None
+        return _Boundary(
+            item.venue,
+            item.trading_pair,
+            key[2],
+            prev[0] + 1,
+            item.seq,
+            item.recv_ts_ns,
+            session_break=False,
+            epoch=epoch,
+        )
 
 
 def _boundaries(
     tapes: Sequence[LoadedTape],
-) -> tuple[_Bounds, dict[int, dict[_PairKey, int]]]:
+) -> tuple[_Bounds, dict[int, dict[_PairKey, int]], frozenset[_PairKey]]:
     """Cross-file seq checks and session epochs.
 
     Pairs where every file has a session id use session mode (epochs from session order; see
@@ -408,7 +429,7 @@ def _boundaries(
                 seen.add(pair)
     for pair in sorted(session_pairs):
         _session_boundaries(tapes, pair, out, starts)
-    return out, starts
+    return out, starts, frozenset(session_pairs)
 
 
 def _keyed(
@@ -546,8 +567,10 @@ def replay_events(
     Validation is eager: ``ValueError`` is raised by this call, not on first iteration.
     """
     tapes = tuple(tapes)
-    bounds, starts = _boundaries(tapes)
-    return _replay_merged(tapes, bounds, starts, stats if stats is not None else TapeReplayStats())
+    bounds, starts, session_pairs = _boundaries(tapes)
+    return _replay_merged(
+        tapes, bounds, starts, stats if stats is not None else TapeReplayStats(), session_pairs
+    )
 
 
 def _replay_merged(
@@ -555,18 +578,24 @@ def _replay_merged(
     bounds: _Bounds,
     starts: dict[int, dict[_PairKey, int]],
     stats: TapeReplayStats,
+    session_pairs: frozenset[_PairKey] = frozenset(),
 ) -> Iterator[ReplayEvent]:
     replayer = _Replayer(stats)
+    continuity = _SessionContinuity(session_pairs)
     merged = heapq.merge(
         *(_keyed(i, t, bounds, starts[i]) for i, t in enumerate(tapes)), key=lambda x: x[:4]
     )
-    for eff, _, _, _, item, epoch in merged:
+    for eff, file_idx, _, _, item, epoch in merged:
         if isinstance(item, _Boundary):
             yield from replayer.boundary(item, eff)
         elif isinstance(item, TapeGap):
             yield from replayer.gap(item, eff, epoch)
         else:
-            yield from replayer.record(cast("TapeRecord", item), eff, epoch)
+            record = cast("TapeRecord", item)
+            cross = continuity.check(record, file_idx, epoch)
+            if cross is not None:
+                yield from replayer.boundary(cross, eff)
+            yield from replayer.record(record, eff, epoch)
 
 
 def iter_tape_events(

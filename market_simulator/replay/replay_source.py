@@ -168,8 +168,11 @@ class ReplayDataSource:
         over the merged stream per ``(venue, pair)``. A file that begins with deltas continues
         the current book state.
 
-        Cross-file continuity: files are ordered by header ``created_ts_ns`` (ties:
-        registration order). For each ``(venue, pair, kind)`` stream the next file's first seq is
+        Cross-file continuity for legacy/mixed pairs follows header ``created_ts_ns`` order
+        (ties: registration order). Session-mode continuity is instead checked in merge order
+        per ``(venue, pair, kind)`` stream within a session: a seq that is not previous + 1
+        after the file changes is a ``seq_cross_file`` gap. For legacy/mixed pairs, for each
+        ``(venue, pair, kind)`` stream the next file's first seq is
         compared with the previous file's last seq: ``prev + 1`` is continuous (no event).
         Session rules (one recorder session per pair at a time), decided per pair over ALL
         tapes registered so far, before any event is produced: if every file containing the

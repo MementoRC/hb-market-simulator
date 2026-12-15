@@ -7,11 +7,22 @@ from pathlib import Path
 
 import pytest
 from data_type_primitives.order_book import OrderBookEntry
-from data_type_primitives.tape import BookDeltaRecord, BookSnapshotRecord, TapeHeader, TapeWriter
+from data_type_primitives.tape import (
+    BookDeltaRecord,
+    BookSnapshotRecord,
+    QuoteRecord,
+    TapeHeader,
+    TapeWriter,
+)
 
 from market_simulator.core.types import TradeType
 from market_simulator.replay.replay_source import ReplayDataSource, apply_replay_event
-from market_simulator.replay.tape_adapter import load_tape, replay_events
+from market_simulator.replay.tape_adapter import (
+    LoadedTape,
+    TapeReplayStats,
+    load_tape,
+    replay_events,
+)
 from market_simulator.simulator.order_book import SimulatedOrderBook
 
 D = Decimal
@@ -278,3 +289,92 @@ class TestReviewFixes:
             ("v", PAIR): (BASE_NS + 5 * MS, BASE_NS + 9 * MS),
             ("v", "ETH-USDT"): (BASE_NS + 5 * MS, BASE_NS + 20 * MS),
         }
+
+
+def _quote(ms, seq):
+    return QuoteRecord(
+        venue="v",
+        trading_pair=PAIR,
+        recv_ts_ns=BASE_NS + ms * MS,
+        seq=seq,
+        bid_price=D(100),
+        bid_size=D(5),
+        ask_price=D(101),
+        ask_size=D(4),
+    )
+
+
+def _run(source, *paths):
+    stats = source.add_tape(*paths)
+    events = list(source.events())
+    return stats, events
+
+
+class TestMergeOrderContinuity:
+    def test_defect1_interleaved_files_no_gap_both_deltas_applied(self, tmp_path):
+        a = _write(tmp_path / "a.tape", [_quote(10, 1), _delta(30, 2, [(100, 8)])], SID_A)
+        b = _write(tmp_path / "b.tape", [_delta(20, 1, [(100, 7)])], SID_A)
+        stats, _ = _run(ReplayDataSource(), a, b)
+        assert stats.gaps_total == 0
+        assert stats.book_resets == 0
+        assert stats.deltas == 2
+        assert stats.deltas_dropped == 0
+
+    def test_defect1_variant_other_file_registered_first(self, tmp_path):
+        a = _write(tmp_path / "a.tape", [_quote(10, 1), _delta(20, 1, [(100, 7)])], SID_A)
+        b = _write(tmp_path / "b.tape", [_delta(30, 2, [(100, 8)])], SID_A)
+        stats, _ = _run(ReplayDataSource(), b, a)
+        assert stats.gaps_total == 0
+        assert stats.book_resets == 0
+        assert stats.deltas == 2
+
+    def test_defect2_interleave_points_reported_and_delta_stream_invalidated(self, tmp_path):
+        a = _write(
+            tmp_path / "a.tape",
+            [_quote(5, 1), _delta(10, 1, [(100, 6)]), _delta(30, 2, [(100, 8)])],
+            SID_A,
+        )
+        b = _write(tmp_path / "b.tape", [_delta(20, 3, [(100, 7)])], SID_A)
+        c = _write(tmp_path / "c.tape", [_delta(40, 4, [(100, 9)])], SID_A)
+        stats, _ = _run(ReplayDataSource(), a, b, c)
+        assert [(g.gap_kind, g.record_kind, g.expected, g.got) for g in stats.gaps] == [
+            ("seq_cross_file", "book_delta", 2, 3),
+            ("seq_cross_file", "book_delta", 4, 2),
+            ("seq_cross_file", "book_delta", 3, 4),
+        ]
+        assert [g.recv_ts_ns for g in stats.gaps] == [BASE_NS + n * MS for n in (20, 30, 40)]
+        assert stats.book_resets == 1
+        assert stats.deltas == 1
+        assert stats.deltas_dropped == 3
+        assert stats.session_breaks == 0
+
+    def test_directly_built_loaded_tape_without_eff_range_has_no_keyerror(self, tmp_path):
+        built = []
+        for name, sid, ms in (("a", SID_A, 1), ("b", SID_B, 10)):
+            loaded = load_tape(_write(tmp_path / f"{name}.tape", [_snap(ms, 1)], sid))
+            built.append(
+                LoadedTape(
+                    loaded.created_ts_ns,
+                    loaded.items,
+                    loaded.first,
+                    loaded.last,
+                    loaded.pairs,
+                    loaded.book_pairs,
+                    sid,
+                    loaded.path,
+                )
+            )
+        assert built[0].pair_eff_range == load_tape(tmp_path / "a.tape").pair_eff_range
+        stats = TapeReplayStats()
+        assert len(list(replay_events(built, stats))) == 3
+        assert stats.session_breaks == 1
+
+    def test_legacy_pair_interleaved_files_stats_unchanged(self, tmp_path):
+        x = _write(tmp_path / "x.tape", [_snap(1, 1), _delta(2, 2), _delta(30, 3)])
+        y = _write(tmp_path / "y.tape", [_delta(20, 4)])
+        source = ReplayDataSource()
+        stats, events = _run(source, x, y)
+        assert (stats.gaps_total, stats.session_breaks, stats.book_resets) == (0, 0, 0)
+        assert (stats.snapshots, stats.deltas, stats.deltas_dropped) == (1, 3, 0)
+        assert len(events) == 4
+        assert [e.data["seq"] for e in events] == [1, 2, 4, 3]
