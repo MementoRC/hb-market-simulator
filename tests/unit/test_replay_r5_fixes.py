@@ -71,8 +71,9 @@ def _quote(ns, seq, bid=(100, 5), ask=(101, 4)):
     )
 
 
-def _write(path: Path, records) -> Path:
-    header = TapeHeader(created_ts_ns=BASE_NS + next(_created))
+def _write(path: Path, records, session_id: str | None = None) -> Path:
+    extra = {"session_id": session_id} if session_id is not None else {}
+    header = TapeHeader(created_ts_ns=BASE_NS + next(_created), extra=extra)
     with TapeWriter(path, header) as writer:
         for record in records:
             writer.write(record)

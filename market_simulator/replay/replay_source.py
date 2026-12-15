@@ -170,10 +170,13 @@ class ReplayDataSource:
 
         Cross-file continuity: files are ordered by header ``created_ts_ns`` (ties:
         registration order). For each ``(venue, pair, kind)`` stream the next file's first seq is
-        compared with the previous file's last seq: ``prev + 1`` is continuous (no event);
-        a first seq of 1 that does not continue the stream is a recorder restart (session
-        break, counted in ``stats.session_breaks``; for a pair's first record in a file, any
-        prior history of the pair qualifies); anything else, including 0, is a cross-file gap
+        compared with the previous file's last seq: ``prev + 1`` is continuous (no event).
+        Session breaks come first from the header ``extra["session_id"]``: a different id for
+        a pair is a recorder restart (``stats.session_breaks``); the same id is never a break
+        (a seq discontinuity is a gap). For legacy tapes (no id on either file) the seq
+        heuristic applies: a first seq of 1 that does not continue the stream is a restart
+        (for a pair's first record in a file, any prior history of the pair qualifies).
+        Anything else, including 0, is a cross-file gap
         (``gap_kind == "seq_cross_file"``, counted in ``stats.gaps``). A break resets the
         pair's book before the triggering record and starts a new session epoch: records of
         an older epoch (overlapping files) are dropped (``stats.stale_records_dropped``). A

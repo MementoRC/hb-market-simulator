@@ -16,8 +16,11 @@ A valid book that is invalidated also gets an empty ORDER_BOOK_SNAPSHOT event
 snapshot. Deltas are dropped while the book is invalid; a snapshot re-validates it.
 Trade-stream gaps are counted but never invalidate the book.
 
-Session epochs: per ``(venue, pair)`` a session break (seq restarts at 1; see
-``_classify``) resets the book before the triggering record and starts a new epoch. Records
+Session epochs: per ``(venue, pair)`` a session break resets the book before the triggering
+record and starts a new epoch. The primary signal is the tape header ``extra["session_id"]``
+(same id across a recorder process's rotated files; a different id is a break; the same id is
+never a break, a seq discontinuity is then a gap). Legacy tapes (no id, or a mix of legacy and
+id files) fall back to the seq heuristic (seq restarts at 1; see ``_classify``). Records
 tagged with an older epoch (overlapping files of the previous session) are dropped and counted
 in ``stale_records_dropped``; they never touch the book or trigger fills.
 """
@@ -48,6 +51,7 @@ if TYPE_CHECKING:
 from market_simulator.replay.data_types import ReplayEvent, ReplayEventType
 
 _BOOK_KINDS = ("book_delta", "book_snapshot")
+SESSION_ID_KEY = "session_id"
 
 
 @dataclass
@@ -149,6 +153,7 @@ class LoadedTape:
     last: dict[_StreamKey, int]
     pairs: frozenset[str] = frozenset()
     book_pairs: frozenset[str] = frozenset()
+    session_id: str | None = None
 
 
 _PairKey = tuple[str, str]
@@ -190,7 +195,11 @@ def load_tape(path: str | Path) -> LoadedTape:
     book_types = (BookSnapshotRecord, BookDeltaRecord, QuoteRecord)
     pairs = frozenset(k[1] for k in first)
     book_pairs = frozenset(item.trading_pair for _, item in items if isinstance(item, book_types))
-    return LoadedTape(reader.header.created_ts_ns, items, first, last, pairs, book_pairs)
+    extra = reader.header.extra
+    session_id = (extra.get(SESSION_ID_KEY) if extra else None) or None
+    return LoadedTape(
+        reader.header.created_ts_ns, items, first, last, pairs, book_pairs, session_id
+    )
 
 
 def _classify(
@@ -212,6 +221,20 @@ def _classify(
     return None
 
 
+def _pair_mode(sid: str | None, last_sid: str | None, known: dict[str, int]) -> str:
+    """How a file's session id relates to a pair's previous file.
+
+    ``"legacy"``: either side lacks an id (heuristics apply); ``"same"``: same recorder
+    session; ``"break"``: a new session; ``"return"``: a session already seen for the pair
+    (an older, overlapping file; its records are stale).
+    """
+    if sid is None or last_sid is None:
+        return "legacy"
+    if sid == last_sid:
+        return "same"
+    return "return" if sid in known else "break"
+
+
 def _boundaries(
     tapes: Sequence[LoadedTape],
 ) -> tuple[dict[tuple[int, int], list[_Boundary]], dict[int, dict[_PairKey, int]]]:
@@ -223,18 +246,39 @@ def _boundaries(
     epoch: dict[_PairKey, int] = {}
     last: dict[_StreamKey, tuple[int, int]] = {}
     seen: set[_PairKey] = set()
+    last_session: dict[_PairKey, str | None] = {}
+    sessions: dict[_PairKey, dict[str, int]] = {}
     out: dict[tuple[int, int], list[_Boundary]] = {}
     starts: dict[int, dict[_PairKey, int]] = {}
     for i in sorted(range(len(tapes)), key=lambda n: (tapes[n].created_ts_ns, n)):
         tape = tapes[i]
+        sid = tape.session_id
         starts[i] = dict(epoch)
-        opened: set[_PairKey] = set()
+        modes: dict[_PairKey, str] = {}
         for key, (seq, pos) in sorted(tape.first.items(), key=lambda kv: kv[1][1]):
             pair = (key[0], key[1])
+            first_of_pair = pair not in modes
+            if first_of_pair:
+                modes[pair] = _pair_mode(sid, last_session.get(pair), sessions.get(pair, {}))
+            mode = modes[pair]
+            if mode == "return":
+                # Older session of the pair resurfacing: keep its epoch so it is dropped as stale.
+                starts[i][pair] = sessions[pair][cast("str", sid)]
+                continue
             prev = last.get(key)
             cur = epoch.get(pair, 0)
-            verdict = _classify(seq, prev, cur, first_of_pair=pair not in opened, seen=pair in seen)
-            opened.add(pair)
+            if mode == "break" and first_of_pair:
+                verdict: str | None = "break"
+            else:
+                verdict = _classify(
+                    seq,
+                    prev,
+                    cur,
+                    first_of_pair=first_of_pair and mode == "legacy",
+                    seen=pair in seen,
+                )
+                if verdict == "break" and mode != "legacy":
+                    verdict = "gap"  # same recorder session: a seq restart is never a break
             if verdict is None:
                 continue
             is_break = verdict == "break"
@@ -254,8 +298,16 @@ def _boundaries(
                 )
             )
         for key, last_seq in tape.last.items():
-            last[key] = (last_seq, epoch.get((key[0], key[1]), 0))
-            seen.add((key[0], key[1]))
+            pair = (key[0], key[1])
+            if modes[pair] != "return":
+                last[key] = (last_seq, epoch.get(pair, 0))
+            seen.add(pair)
+        for pair, mode in modes.items():
+            if mode == "return":
+                continue
+            last_session[pair] = sid
+            if sid is not None:
+                sessions.setdefault(pair, {}).setdefault(sid, epoch.get(pair, 0))
     return out, starts
 
 
@@ -384,7 +436,9 @@ def replay_events(
 
     Merge key: ``(effective ns, file registration order, position in file)``. Gap detection
     is per file (done at load); cross-file seq continuity is checked between consecutive
-    files ordered by header ``created_ts_ns`` (see ``ReplayDataSource.add_tape``).
+    files ordered by header ``created_ts_ns`` (see ``ReplayDataSource.add_tape``). Session
+    breaks are detected from the header ``session_id`` (primary); the seq heuristic is the
+    fallback for legacy tapes.
     """
     replayer = _Replayer(stats if stats is not None else TapeReplayStats())
     bounds, starts = _boundaries(tapes)
