@@ -356,6 +356,8 @@ class SandboxEngine:
                 conn.sim_exchange.process_tick(event.timestamp)
             if on_event:
                 on_event(event, self._connectors)
+            for conn in self._connectors.values():
+                conn.sim_exchange._end_record()  # noqa: SLF001
             count += 1
 
         return self._build_result(start, end, count)

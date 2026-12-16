@@ -380,11 +380,12 @@ class SimulatedExchange:
            that have met their trigger condition (cancel + spawn market order).
         3. Match remaining open non-conditional orders via the MatchingEngine.
 
-        An order matches at most once per tick: a MARKET child spawned (and matched) in
-        step 2 is skipped in step 3, and its unfilled remainder waits for the next tick.
+        An order matches at most once per record: a MARKET order matched at placement (before
+        this tick, or as a fired conditional's child in step 2) or an order matched by
+        ``process_trade`` for this record is skipped in step 3, and its unfilled remainder
+        waits for the next record. The once-per-record set is cleared when the tick finishes.
         """
         self._current_timestamp = timestamp
-        self._matched_this_tick.clear()
 
         # Step 2: Evaluate conditional orders.
         # Snapshot the list to avoid mutation issues while iterating.
@@ -411,6 +412,12 @@ class SimulatedExchange:
 
             self._process_fill(order, result.fill_price, result.fill_amount)
 
+        self._matched_this_tick.clear()
+
+    def _end_record(self) -> None:
+        """Forget this record's matches (engine hook, called after the record's callbacks)."""
+        self._matched_this_tick.clear()
+
     def process_trade(
         self,
         trading_pair: str,
@@ -432,6 +439,7 @@ class SimulatedExchange:
         ):
             if not order.is_open:  # cancelled/closed since the snapshot
                 continue
+            self._matched_this_tick.add(order.client_order_id)
             self._process_fill(
                 order,
                 result.fill_price,

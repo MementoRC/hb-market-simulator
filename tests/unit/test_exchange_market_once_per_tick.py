@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from market_simulator.core.events import MarketEvent
-from market_simulator.core.types import InFlightOrder, MatchResult, OrderType
+from market_simulator.core.types import InFlightOrder, MatchResult, OrderType, TradeType
 from market_simulator.simulator.exchange import SimulatedExchange, SimulatedExchangeConfig
 from market_simulator.simulator.fee_model import ZeroFeeModel
 from market_simulator.simulator.matching_engine import MatchingEngine
@@ -50,6 +50,74 @@ def _exchange() -> tuple[SimulatedExchange, list[Decimal]]:
 
 def _stop_buy(ex: SimulatedExchange, amount: str) -> None:
     ex.buy(PAIR, D(amount), OrderType.STOP_LOSS, price=D("101"), trigger_price=D("101"))
+
+
+class _BothHooksEngine(MatchingEngine):
+    """Fills a LIMIT order for 1 BTC from BOTH hooks (trade and tick) on every call."""
+
+    def check_and_match(
+        self, order: InFlightOrder, order_book: SimulatedOrderBook
+    ) -> MatchResult | None:
+        if order.remaining_amount <= 0:
+            return None
+        return MatchResult(fill_price=D("101"), fill_amount=D("1"), is_partial=True)
+
+    def match_trade(self, trading_pair, price, amount, aggressor_side, orders):
+        return [
+            (o, MatchResult(fill_price=price, fill_amount=D("1"), is_partial=True))
+            for o in orders
+            if o.remaining_amount > 0
+        ]
+
+
+class TestOncePerRecordAcrossPlacementAndHooks:
+    def test_market_placed_before_tick_does_not_fill_twice_in_one_record(self):
+        ex, fills = _exchange()
+        ex.buy(PAIR, D("3"), OrderType.MARKET, price=D("101"))  # on_tick-style, before the tick
+
+        ex.process_tick(1.0)
+
+        assert fills == [D("1")]
+
+    def test_market_placed_before_tick_remainder_fills_on_next_record(self):
+        ex, fills = _exchange()
+        ex.buy(PAIR, D("3"), OrderType.MARKET, price=D("101"))
+
+        ex.process_tick(1.0)
+        ex.process_tick(2.0)
+
+        assert fills == [D("1"), D("1")]
+
+    def test_market_placed_after_record_is_matched_by_next_record(self):
+        ex, fills = _exchange()
+        ex.process_tick(1.0)
+        ex.buy(PAIR, D("3"), OrderType.MARKET, price=D("101"))  # on_event-style, after the tick
+        ex._end_record()
+
+        ex.process_tick(2.0)
+
+        assert fills == [D("1"), D("1")]
+
+    def test_limit_matched_by_trade_is_skipped_by_tick_in_same_record(self):
+        ex, fills = _exchange()
+        ex._matching_engine = _BothHooksEngine()
+        ex.buy(PAIR, D("3"), OrderType.LIMIT, price=D("101"))
+
+        ex.process_trade(PAIR, D("101"), D("5"), TradeType.SELL, timestamp=1.0)
+        ex.process_tick(1.0)
+
+        assert fills == [D("1")]
+
+    def test_limit_fills_once_per_record_over_several_records(self):
+        ex, fills = _exchange()
+        ex._matching_engine = _BothHooksEngine()
+        ex.buy(PAIR, D("3"), OrderType.LIMIT, price=D("101"))
+
+        for ts in (1.0, 2.0):
+            ex.process_trade(PAIR, D("101"), D("5"), TradeType.SELL, timestamp=ts)
+            ex.process_tick(ts)
+
+        assert fills == [D("1"), D("1")]
 
 
 class TestMarketFillsOncePerTick:
