@@ -227,6 +227,17 @@ class TestRecordEpoch:
         assert fills == [D("1")]
 
 
+class TestFillEpochBookkeeping:
+    def test_cleanup_done_orders_drops_fill_epoch_entry(self):  # C
+        ex, _ = _exchange()
+        order_id = ex.buy(PAIR, D("1"), OrderType.MARKET, price=D("101"))
+        assert order_id in ex._last_fill_epoch
+
+        assert ex.order_tracker.cleanup_done_orders() == 1
+
+        assert order_id not in ex._last_fill_epoch
+
+
 class TestMarketFillsOncePerTick:
     def test_market_larger_than_one_record_depth_fills_only_that_depth(self):
         ex, fills = _exchange()

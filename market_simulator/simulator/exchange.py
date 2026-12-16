@@ -152,6 +152,7 @@ class SimulatedExchange:
         self._balance_manager = BalanceManager()
         self._matching_engine = matching_engine or LimitOrderEngine()
         self._order_tracker = OrderTracker()
+        self._order_tracker._on_remove = self._forget_fill_epoch  # noqa: SLF001
         self._fee_model = fee_model or FlatFeeModel()
         self._event_bus = EventBusAdapter()
         self._trigger_engine: TriggerEngine = trigger_engine or StandardTriggerEngine()
@@ -401,6 +402,13 @@ class SimulatedExchange:
         """Start a new record epoch (engine hook, called before the record is applied)."""
         self._record_managed = True
         self._record_epoch += 1
+
+    def _end_record_management(self) -> None:
+        """Return to standalone epoch handling (engine hook, called when a replay ends)."""
+        self._record_managed = False
+
+    def _forget_fill_epoch(self, client_order_id: str) -> None:
+        self._last_fill_epoch.pop(client_order_id, None)
 
     def _filled_this_record(self, order: InFlightOrder) -> bool:
         return self._last_fill_epoch.get(order.client_order_id) == self._record_epoch

@@ -243,6 +243,23 @@ class SandboxEngine:
         Returns:
             SimulationResult with final state.
         """
+        try:
+            return self._run(on_tick)
+        finally:
+            self._end_record_management()
+
+    def _end_record_management(self) -> None:
+        """Hand epoch handling back to the exchanges (standalone ticks work again)."""
+        for connector in self._connectors.values():
+            connector.sim_exchange._end_record_management()  # noqa: SLF001
+
+    def _run(
+        self,
+        on_tick: Callable[[float, dict[str, SimulatedConnectorCore]], None] | None,
+    ) -> SimulationResult:
+        # Mark every exchange engine-driven up front (also when a step applies no record).
+        for connector in self._connectors.values():
+            connector.sim_exchange._begin_record()  # noqa: SLF001
         self.initialize()
 
         start = self._config.start_timestamp
@@ -253,11 +270,9 @@ class SandboxEngine:
         timestamp = start
 
         while timestamp <= end:
-            # 1. Apply replay events up to this timestamp. Every exchange starts a new epoch
-            # for the step (even with no events), so orders placed in the previous step's
-            # callbacks are eligible again; each applied record then gets its own epoch.
-            for connector in self._connectors.values():
-                connector.sim_exchange._begin_record()  # noqa: SLF001
+            # 1. Apply replay events up to this timestamp. The record epoch advances only
+            # when a record is actually applied (inside _apply_events_up_to): a step with no
+            # new record gives no new market data, so orders already filled stay skipped.
             self._apply_events_up_to(timestamp)
 
             # 2. Call user tick callback (place/cancel orders)
@@ -310,6 +325,15 @@ class SandboxEngine:
 
         ``ticks_processed`` in the result is the number of records stepped.
         """
+        try:
+            return self._run_events(on_event)
+        finally:
+            self._end_record_management()
+
+    def _run_events(
+        self,
+        on_event: Callable[[ReplayEvent, dict[str, SimulatedConnectorCore]], None] | None,
+    ) -> SimulationResult:
         self._prepare_connectors()
         start = self._config.start_timestamp
         end = self._config.end_timestamp
