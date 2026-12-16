@@ -66,10 +66,16 @@ class TapeBuilder:
             TradeRecord(price=D(price), size=D(size), side=side, trade_id=trade_id, **base)
         )
 
-    def quote(self) -> None:
+    def quote(self, bid=(1, 1), ask=(2, 1)) -> None:
         base = self._base("quote", 0)
         self.records.append(
-            QuoteRecord(bid_price=D(1), bid_size=D(1), ask_price=D(2), ask_size=D(1), **base)
+            QuoteRecord(
+                bid_price=D(bid[0]),
+                bid_size=D(bid[1]),
+                ask_price=D(ask[0]),
+                ask_size=D(ask[1]),
+                **base,
+            )
         )
 
     def write(self, path: Path) -> Path:
@@ -250,6 +256,79 @@ class TestTrades:
         assert events[0].data["bids"] == [(D(1), D(1))]
         assert events[0].data["asks"] == [(D(2), D(1))]
         assert stats.quotes == 1
+
+
+def _depth_after(tmp_path, build) -> tuple[list, list]:
+    """Replay a tape built by ``build(b)`` and return (bids, asks) best-first."""
+    b = TapeBuilder()
+    build(b)
+    book = SimulatedOrderBook(PAIR)
+    _apply_all(b.write(tmp_path / "t.tape"), book)
+    return book.get_depth(TradeType.BUY, 10), book.get_depth(TradeType.SELL, 10)
+
+
+_DEEP = ([(100, 5), (99, 3), (98, 2)], [(101, 4), (102, 6), (103, 1)])
+
+
+class TestQuotePreservesDepth:
+    def test_quote_at_same_best_prices_keeps_deeper_levels(self, tmp_path):
+        def build(b):
+            b.snapshot(*_DEEP)
+            b.quote(bid=(100, 7), ask=(101, 8))
+
+        bids, asks = _depth_after(tmp_path, build)
+        assert bids == [(D(100), D(7)), (D(99), D(3)), (D(98), D(2))]
+        assert asks == [(D(101), D(8)), (D(102), D(6)), (D(103), D(1))]
+
+    def test_quote_improving_best_bid_adds_level_and_keeps_depth(self, tmp_path):
+        def build(b):
+            b.snapshot(*_DEEP)
+            b.quote(bid=(100.5, 2), ask=(101, 4))
+
+        bids, _ = _depth_after(tmp_path, build)
+        assert bids == [(D("100.5"), D(2)), (D(100), D(5)), (D(99), D(3)), (D(98), D(2))]
+
+    def test_quote_moving_best_bid_down_removes_bids_above_only(self, tmp_path):
+        def build(b):
+            b.snapshot(*_DEEP)
+            b.quote(bid=(99, 9), ask=(101, 4))
+
+        bids, _ = _depth_after(tmp_path, build)
+        assert bids == [(D(99), D(9)), (D(98), D(2))]
+
+    def test_quote_asks_improve_and_move_up(self, tmp_path):
+        def improve(b):
+            b.snapshot(*_DEEP)
+            b.quote(bid=(100, 5), ask=(100.5, 2))
+
+        def worsen(b):
+            b.snapshot(*_DEEP)
+            b.quote(bid=(100, 5), ask=(102, 9))
+
+        _, improved = _depth_after(tmp_path, improve)
+        assert improved == [(D("100.5"), D(2)), (D(101), D(4)), (D(102), D(6)), (D(103), D(1))]
+        (tmp_path / "t.tape").unlink()
+        _, worsened = _depth_after(tmp_path, worsen)
+        assert worsened == [(D(102), D(9)), (D(103), D(1))]
+
+    def test_later_diff_applies_against_preserved_depth(self, tmp_path):
+        def build(b):
+            b.snapshot(*_DEEP)
+            b.quote(bid=(100, 7), ask=(101, 4))
+            b.delta(bids=[(99, 0), (98, 4)], asks=[(102, 1)])
+
+        bids, asks = _depth_after(tmp_path, build)
+        assert bids == [(D(100), D(7)), (D(98), D(4))]
+        assert asks == [(D(101), D(4)), (D(102), D(1)), (D(103), D(1))]
+
+    def test_quote_only_stream_still_replaces_l1(self, tmp_path):
+        def build(b):
+            b.quote(bid=(100, 1), ask=(101, 1))
+            b.quote(bid=(99, 1), ask=(102, 1))
+
+        bids, asks = _depth_after(tmp_path, build)
+        assert bids == [(D(99), D(1))]
+        assert asks == [(D(102), D(1))]
 
 
 class TestMerge:

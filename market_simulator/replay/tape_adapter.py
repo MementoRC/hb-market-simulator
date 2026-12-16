@@ -7,7 +7,10 @@ registration order, then position in file. ``seq`` is assigned per
 never be re-sorted across kinds by ``seq``; it is carried only for diagnostics.
 
 Quotes (L1) become one-level-per-side ORDER_BOOK_SNAPSHOT events (``data["source"] ==
-"quote"``) and count as snapshots for validity.
+"quote"``) and count as snapshots for validity. On a quote-only stream the event is a full L1
+replacement. When the pair already holds snapshot depth, a quote updates only the top of
+the book: it sets the quoted level, drops bids above the new best bid and asks below the new
+best ask, and keeps deeper levels (the event carries the merged book).
 
 Gap resync: per ``(venue, trading_pair)`` the book is INVALID from the start until the first
 snapshot. A gap on a book stream (``book_delta`` or ``book_snapshot``) invalidates it again.
@@ -85,6 +88,21 @@ class TapeReplayStats:
 
 def _levels(levels: tuple) -> list[tuple[Decimal, Decimal]]:
     return [(entry.price, entry.quantity) for entry in levels]
+
+
+def _apply_diffs(side: dict, diffs: list[tuple[Decimal, Decimal]]) -> None:
+    for price, qty in diffs:
+        if qty > 0:
+            side[price] = qty
+        else:
+            side.pop(price, None)
+
+
+def _apply_quote_side(side: dict, price: Decimal, size: Decimal, *, is_bid: bool) -> None:
+    """Set the quoted top level; drop only levels it makes stale (bids above, asks below)."""
+    for p in [p for p in side if (p > price if is_bid else p < price)]:
+        del side[p]
+    side[price] = size
 
 
 def _common(
@@ -497,6 +515,8 @@ class _Replayer:
         self.valid: set[tuple[str, str]] = set()
         self.seen_snapshot: set[tuple[str, str]] = set()
         self.epoch: dict[tuple[str, str], int] = {}
+        # Snapshot-derived depth per pair, so a quote can update only the top of the book.
+        self.depth: dict[tuple[str, str], tuple[dict, dict]] = {}
 
     def _stale(self, venue: str, pair: str, epoch: int) -> bool:
         """True once a newer session epoch has started for the pair."""
@@ -508,6 +528,7 @@ class _Replayer:
         key = (g.venue, g.trading_pair)
         if (force or g.record_kind in _BOOK_KINDS) and key in self.valid:
             self.valid.discard(key)
+            self.depth.pop(key, None)
             self.stats.book_resets += 1
             return [_book_reset_event(g, max(eff, g.recv_ts_ns))]
         return []
@@ -560,15 +581,26 @@ class _Replayer:
             data = _common(item, eff)
             data["bids"] = _levels(item.bids)
             data["asks"] = _levels(item.asks)
+            self.depth[key] = (dict(data["bids"]), dict(data["asks"]))
             return [_event(item, ReplayEventType.ORDER_BOOK_SNAPSHOT, data, eff)]
         if isinstance(item, QuoteRecord):
             self.valid.add(key)
             self.seen_snapshot.add(key)
             stats.quotes += 1
             data = _common(item, eff)
-            data["bids"] = [(item.bid_price, item.bid_size)] if item.bid_size > 0 else []
-            data["asks"] = [(item.ask_price, item.ask_size)] if item.ask_size > 0 else []
             data["source"] = "quote"
+            depth = self.depth.get(key)
+            if depth is None:
+                data["bids"] = [(item.bid_price, item.bid_size)] if item.bid_size > 0 else []
+                data["asks"] = [(item.ask_price, item.ask_size)] if item.ask_size > 0 else []
+            else:
+                bids, asks = depth
+                if item.bid_size > 0:
+                    _apply_quote_side(bids, item.bid_price, item.bid_size, is_bid=True)
+                if item.ask_size > 0:
+                    _apply_quote_side(asks, item.ask_price, item.ask_size, is_bid=False)
+                data["bids"] = list(bids.items())
+                data["asks"] = list(asks.items())
             return [_event(item, ReplayEventType.ORDER_BOOK_SNAPSHOT, data, eff)]
         if isinstance(item, BookDeltaRecord):
             if key not in self.valid:
@@ -580,6 +612,10 @@ class _Replayer:
             data = _common(item, eff)
             data["bid_diffs"] = _levels(item.bids)
             data["ask_diffs"] = _levels(item.asks)
+            depth = self.depth.get(key)
+            if depth is not None:
+                _apply_diffs(depth[0], data["bid_diffs"])
+                _apply_diffs(depth[1], data["ask_diffs"])
             return [_event(item, ReplayEventType.ORDER_BOOK_DIFF, data, eff)]
         stats.trades += 1
         data = _common(item, eff)
