@@ -253,7 +253,11 @@ class SandboxEngine:
         timestamp = start
 
         while timestamp <= end:
-            # 1. Apply replay events up to this timestamp
+            # 1. Apply replay events up to this timestamp. Every exchange starts a new epoch
+            # for the step (even with no events), so orders placed in the previous step's
+            # callbacks are eligible again; each applied record then gets its own epoch.
+            for connector in self._connectors.values():
+                connector.sim_exchange._begin_record()  # noqa: SLF001
             self._apply_events_up_to(timestamp)
 
             # 2. Call user tick callback (place/cancel orders)
@@ -350,14 +354,14 @@ class SandboxEngine:
                 self._clock.reset(start_ns=ns)  # exact first ns, even if negative
             else:
                 self._clock.set_time_ns(ns)
+            for conn in self._connectors.values():
+                conn.sim_exchange._begin_record()  # noqa: SLF001
             apply_replay_event(event, order_books, on_trade=connector.sim_exchange.process_trade)
             self._events_replayed += 1
             for conn in self._connectors.values():
                 conn.sim_exchange.process_tick(event.timestamp)
             if on_event:
                 on_event(event, self._connectors)
-            for conn in self._connectors.values():
-                conn.sim_exchange._end_record()  # noqa: SLF001
             count += 1
 
         return self._build_result(start, end, count)
@@ -382,6 +386,9 @@ class SandboxEngine:
                     continue
                 if event.timestamp > timestamp:
                     break
+                # Each applied record is its own epoch, so a trade fill from an earlier
+                # record of the batch does not suppress tick matching against a later one.
+                connector.sim_exchange._begin_record()  # noqa: SLF001
                 apply_replay_event(
                     event, order_books, on_trade=connector.sim_exchange.process_trade
                 )

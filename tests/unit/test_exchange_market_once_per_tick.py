@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from decimal import Decimal
 
 from market_simulator.core.events import MarketEvent
@@ -92,7 +93,7 @@ class TestOncePerRecordAcrossPlacementAndHooks:
         ex, fills = _exchange()
         ex.process_tick(1.0)
         ex.buy(PAIR, D("3"), OrderType.MARKET, price=D("101"))  # on_event-style, after the tick
-        ex._end_record()
+        ex._begin_record()  # the engine starts the next record before applying it
 
         ex.process_tick(2.0)
 
@@ -118,6 +119,112 @@ class TestOncePerRecordAcrossPlacementAndHooks:
             ex.process_tick(ts)
 
         assert fills == [D("1"), D("1")]
+
+
+class _DuplicateTradeEngine(MatchingEngine):
+    """match_trade returns two partial results for the same order (and one oversized)."""
+
+    def __init__(self, amounts: list[str]) -> None:
+        self._amounts = amounts
+
+    def check_and_match(self, order, order_book):
+        return None
+
+    def match_trade(self, trading_pair, price, amount, aggressor_side, orders):
+        return [
+            (o, MatchResult(fill_price=price, fill_amount=D(a), is_partial=True))
+            for o in orders
+            for a in self._amounts
+        ]
+
+
+class _BookGatedEngine(MatchingEngine):
+    """Fills 1 BTC at the best ask; no fill when the ask side is empty."""
+
+    def check_and_match(self, order, order_book):
+        if order_book.best_ask is None or order.remaining_amount <= 0:
+            return None
+        return MatchResult(fill_price=D("101"), fill_amount=D("1"), is_partial=True)
+
+
+class _RaiseOnceEngine(_OnePerMatchEngine):
+    def __init__(self) -> None:
+        self.armed = True
+
+    def check_and_match(self, order, order_book):
+        if self.armed:
+            self.armed = False
+            raise RuntimeError("boom")
+        return super().check_and_match(order, order_book)
+
+
+class TestRecordEpoch:
+    def test_duplicate_trade_results_apply_once_per_record(self):  # M1
+        ex, fills = _exchange()
+        ex._matching_engine = _DuplicateTradeEngine(["2", "2"])
+        ex.buy(PAIR, D("3"), OrderType.LIMIT, price=D("101"))
+
+        ex.process_trade(PAIR, D("101"), D("5"), TradeType.SELL, timestamp=1.0)
+
+        assert fills == [D("2")]
+
+    def test_fill_is_capped_by_remaining_quantity(self):  # M1
+        ex, fills = _exchange()
+        ex._matching_engine = _DuplicateTradeEngine(["5"])
+        ex.buy(PAIR, D("3"), OrderType.LIMIT, price=D("101"))
+
+        ex.process_trade(PAIR, D("101"), D("5"), TradeType.SELL, timestamp=1.0)
+
+        assert fills == [D("3")]
+
+    def test_market_placed_on_empty_book_fills_on_first_liquid_record(self):  # M2
+        ex, fills = _exchange()
+        ex._matching_engine = _BookGatedEngine()
+        book = ex.get_order_book(PAIR)
+        book.apply_snapshot(bids=[], asks=[])
+        ex.buy(PAIR, D("3"), OrderType.MARKET, price=D("101"))
+        assert fills == []
+        book.apply_snapshot(bids=[(D("100"), D("50"))], asks=[(D("101"), D("50"))])
+
+        ex.process_tick(1.0)
+
+        assert fills == [D("1")]
+
+    def test_partial_market_placed_after_tick_fills_on_next_record(self):  # M3
+        ex, fills = _exchange()
+        ex._begin_record()
+        ex.process_tick(1.0)  # this exchange already ticked for record N
+        ex.buy(PAIR, D("3"), OrderType.MARKET, price=D("101"))  # a listener on another connector
+        ex._begin_record()  # record N+1 starts
+
+        ex.process_tick(2.0)
+
+        assert fills == [D("1"), D("1")]
+
+    def test_later_record_in_batch_still_matches_after_trade_fill(self):  # M4
+        ex, fills = _exchange()
+        ex._matching_engine = _BothHooksEngine()
+        ex.buy(PAIR, D("3"), OrderType.LIMIT, price=D("101"))
+        ex._begin_record()
+        ex.process_trade(PAIR, D("101"), D("5"), TradeType.SELL, timestamp=1.0)
+        ex._begin_record()  # a later liquid snapshot of the same run() batch
+
+        ex.process_tick(2.0)
+
+        assert fills == [D("1"), D("1")]
+
+    def test_exception_in_record_does_not_suppress_next_record_fill(self):  # L1
+        ex, fills = _exchange()
+        ex._matching_engine = _RaiseOnceEngine()
+        ex.buy(PAIR, D("1"), OrderType.LIMIT, price=D("101"))
+        ex._begin_record()
+        with contextlib.suppress(RuntimeError):
+            ex.process_tick(1.0)
+        ex._begin_record()
+
+        ex.process_tick(2.0)
+
+        assert fills == [D("1")]
 
 
 class TestMarketFillsOncePerTick:

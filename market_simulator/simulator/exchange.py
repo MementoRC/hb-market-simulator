@@ -161,9 +161,14 @@ class SimulatedExchange:
 
         # State
         self._current_timestamp: float = 0.0
-        # MARKET orders that already matched during the current tick (a fired conditional's
-        # child); step 3 of the same tick must not match them again.
-        self._matched_this_tick: set[str] = set()
+        # Record epoch: an order that actually filled in the current epoch (at placement,
+        # via process_trade or process_tick) is not matched again until the epoch advances.
+        # The engine advances it via _begin_record() when a record starts being applied; a
+        # standalone exchange (no engine) advances it when process_tick finishes.
+        self._record_epoch = 0
+        self._last_fill_epoch: dict[str, int] = {}
+        self._record_managed = False
+        self._trade_epoch = -1
         self._ready = False
         self._trade_counter = 0
 
@@ -383,8 +388,24 @@ class SimulatedExchange:
         An order matches at most once per record: a MARKET order matched at placement (before
         this tick, or as a fired conditional's child in step 2) or an order matched by
         ``process_trade`` for this record is skipped in step 3, and its unfilled remainder
-        waits for the next record. The once-per-record set is cleared when the tick finishes.
+        waits for the next record. Without an engine driving records (``_begin_record``), a
+        tick closes the record: the epoch advances when it finishes, even if it raised.
         """
+        try:
+            self._process_tick(timestamp)
+        finally:
+            if not self._record_managed:
+                self._record_epoch += 1
+
+    def _begin_record(self) -> None:
+        """Start a new record epoch (engine hook, called before the record is applied)."""
+        self._record_managed = True
+        self._record_epoch += 1
+
+    def _filled_this_record(self, order: InFlightOrder) -> bool:
+        return self._last_fill_epoch.get(order.client_order_id) == self._record_epoch
+
+    def _process_tick(self, timestamp: float) -> None:
         self._current_timestamp = timestamp
 
         # Step 2: Evaluate conditional orders.
@@ -400,7 +421,7 @@ class SimulatedExchange:
 
         # Step 3: Match non-conditional open orders.
         for order in list(self._order_tracker.non_conditional_orders):
-            if order.client_order_id in self._matched_this_tick:
+            if self._filled_this_record(order):
                 continue
             order_book = self._order_books.get(order.trading_pair)
             if order_book is None:
@@ -411,12 +432,6 @@ class SimulatedExchange:
                 continue
 
             self._process_fill(order, result.fill_price, result.fill_amount)
-
-        self._matched_this_tick.clear()
-
-    def _end_record(self) -> None:
-        """Forget this record's matches (engine hook, called after the record's callbacks)."""
-        self._matched_this_tick.clear()
 
     def process_trade(
         self,
@@ -433,13 +448,19 @@ class SimulatedExchange:
         to the order book by the caller, so fills here do not consume book depth.
         Engines that do not consume trades (default hook) produce no fills.
         """
+        if not self._record_managed:
+            # Standalone: a second trade without an intervening tick is a new record.
+            if self._trade_epoch == self._record_epoch:
+                self._record_epoch += 1
+            self._trade_epoch = self._record_epoch
         orders = list(self._order_tracker.non_conditional_orders)
         for order, result in self._matching_engine.match_trade(
             trading_pair, price, amount, aggressor_side, orders
         ):
-            if not order.is_open:  # cancelled/closed since the snapshot
+            # Cancelled/closed since the snapshot, or already filled in this record (an engine
+            # may return several partial results for one order from a single trade).
+            if not order.is_open or self._filled_this_record(order):
                 continue
-            self._matched_this_tick.add(order.client_order_id)
             self._process_fill(
                 order,
                 result.fill_price,
@@ -543,7 +564,6 @@ class SimulatedExchange:
         if order_type == OrderType.MARKET:
             order_book = self._order_books.get(trading_pair)
             if order_book:
-                self._matched_this_tick.add(order.client_order_id)
                 result = self._matching_engine.check_and_match(order, order_book)
                 if result:
                     self._process_fill(order, result.fill_price, result.fill_amount)
@@ -666,6 +686,10 @@ class SimulatedExchange:
         ``is_maker`` (None = decide from order type) is forwarded to the fee
         model only when set, so custom FeeModels with the old signature work.
         """
+        fill_amount = min(fill_amount, order.remaining_amount)
+        if fill_amount <= 0:
+            return
+        self._last_fill_epoch[order.client_order_id] = self._record_epoch
         now = self._current_timestamp if timestamp is None else timestamp
         # Calculate fee
         fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
