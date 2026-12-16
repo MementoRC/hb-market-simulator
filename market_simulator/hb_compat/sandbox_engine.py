@@ -293,7 +293,10 @@ class SandboxEngine:
         zero-latency taker using only data already seen): a synchronous matching attempt at
         placement whose price/quantity depend on the configured matching engine (e.g. VWAP
         across levels with OrderBookDepthEngine); any open remainder (empty or insufficient
-        book) is retried on later records.
+        book) is retried on later records only: a record can fill a given order at most once
+        (a MARKET order that matched at placement or on its spawning tick, e.g. the child of a
+        fired stop, is not matched again by the same record's tick; its remainder waits for
+        the next record).
 
         Records with event time below ``start_timestamp`` are not stepped. First ALL
         sources are warmed up (every pre-window record, in global order): snapshots, diffs,

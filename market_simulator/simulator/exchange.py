@@ -161,6 +161,9 @@ class SimulatedExchange:
 
         # State
         self._current_timestamp: float = 0.0
+        # MARKET orders that already matched during the current tick (a fired conditional's
+        # child); step 3 of the same tick must not match them again.
+        self._matched_this_tick: set[str] = set()
         self._ready = False
         self._trade_counter = 0
 
@@ -376,8 +379,12 @@ class SimulatedExchange:
         2. Evaluate all open conditional orders via TriggerEngine; fire any
            that have met their trigger condition (cancel + spawn market order).
         3. Match remaining open non-conditional orders via the MatchingEngine.
+
+        An order matches at most once per tick: a MARKET child spawned (and matched) in
+        step 2 is skipped in step 3, and its unfilled remainder waits for the next tick.
         """
         self._current_timestamp = timestamp
+        self._matched_this_tick.clear()
 
         # Step 2: Evaluate conditional orders.
         # Snapshot the list to avoid mutation issues while iterating.
@@ -392,6 +399,8 @@ class SimulatedExchange:
 
         # Step 3: Match non-conditional open orders.
         for order in list(self._order_tracker.non_conditional_orders):
+            if order.client_order_id in self._matched_this_tick:
+                continue
             order_book = self._order_books.get(order.trading_pair)
             if order_book is None:
                 continue
@@ -526,6 +535,7 @@ class SimulatedExchange:
         if order_type == OrderType.MARKET:
             order_book = self._order_books.get(trading_pair)
             if order_book:
+                self._matched_this_tick.add(order.client_order_id)
                 result = self._matching_engine.check_and_match(order, order_book)
                 if result:
                     self._process_fill(order, result.fill_price, result.fill_amount)
