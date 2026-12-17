@@ -117,6 +117,10 @@ class SimulatedOrderBook:
 
         self._invalidate_cache()
 
+    def record_trade_price(self, price: Decimal) -> None:
+        """Record the last trade price without touching book levels."""
+        self._last_trade_price = price
+
     def apply_trade(self, price: Decimal, amount: Decimal, side: TradeType) -> None:
         """Record a trade and reduce liquidity at the traded price level.
 

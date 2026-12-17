@@ -5,6 +5,7 @@ Tracks open orders, records trade fills, and manages order state transitions.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import Decimal
 
 from market_simulator.core.types import (
@@ -22,6 +23,8 @@ class OrderTracker:
     def __init__(self) -> None:
         self._orders: dict[str, InFlightOrder] = {}
         self._order_counter: int = 0
+        # Internal hook: the owning exchange drops per-order bookkeeping on removal.
+        self._on_remove: Callable[[str], None] | None = None
 
     def generate_order_id(self, prefix: str = "SIM") -> str:
         """Generate a unique client order ID."""
@@ -148,4 +151,6 @@ class OrderTracker:
         done_ids = [oid for oid, o in self._orders.items() if o.is_done]
         for oid in done_ids:
             del self._orders[oid]
+            if self._on_remove is not None:
+                self._on_remove(oid)
         return len(done_ids)

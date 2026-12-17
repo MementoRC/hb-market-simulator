@@ -47,6 +47,28 @@ class TestSimulatedClock:
         with pytest.raises(ValueError, match="backwards"):
             clock.set_time(5.0)
 
+    def test_time_ns_and_time(self):
+        clock = SimulatedClock(start_time=1000.5)
+        assert clock.time_ns() == 1_000_500_000_000
+        assert clock.time() == 1000.5
+        assert clock.current_time == 1000.5
+
+    def test_set_time_ns_is_exact_and_monotonic(self):
+        clock = SimulatedClock()
+        ns = 1_700_000_000_123_456_789
+        clock.set_time_ns(ns)
+        assert clock.time_ns() == ns
+        clock.set_time_ns(ns)  # equal is allowed
+        with pytest.raises(ValueError, match="backwards"):
+            clock.set_time_ns(ns - 1)
+
+    def test_float_and_ns_apis_agree(self):
+        clock = SimulatedClock(start_time=10.0, tick_size=0.25)
+        clock.advance()
+        assert clock.time_ns() == 10_250_000_000
+        clock.set_time(11.0)
+        assert clock.time_ns() == 11_000_000_000
+
     def test_reset(self):
         clock = SimulatedClock(start_time=100.0)
         clock.advance()

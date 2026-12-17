@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import csv
 import logging
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -94,24 +94,125 @@ def load_order_book_snapshots_csv(path: Path, trading_pair: str = "") -> list[di
     """Load order book snapshots from CSV.
 
     Expected columns: timestamp, side, price, quantity
-    Groups by timestamp to form snapshots.
+    Groups by (timestamp, trading pair) to form snapshots.
 
     Returns list of dicts: {timestamp, trading_pair, bids: [...], asks: [...]}
     """
-    rows_by_ts: dict[float, dict] = {}
+    rows_by_group: dict[tuple[float, str], dict] = {}
 
     with open(path, newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
             ts = float(row["timestamp"])
-            pair = trading_pair or row.get("trading_pair", "")
-            if ts not in rows_by_ts:
-                rows_by_ts[ts] = {"timestamp": ts, "trading_pair": pair, "bids": [], "asks": []}
-            entry = (Decimal(row["price"]), Decimal(row["quantity"]))
-            if row["side"].lower() in ("bid", "buy"):
-                rows_by_ts[ts]["bids"].append(entry)
-            else:
-                rows_by_ts[ts]["asks"].append(entry)
+            pair = _require_pair(trading_pair or row.get("trading_pair", "") or "")
+            group = (ts, pair)
+            if group not in rows_by_group:
+                rows_by_group[group] = {
+                    "timestamp": ts,
+                    "trading_pair": pair,
+                    "bids": [],
+                    "asks": [],
+                }
+            entry = (Decimal(row["price"]), _diff_quantity(row["quantity"]))
+            key = "bids" if _is_bid_side(row["side"]) else "asks"
+            rows_by_group[group][key].append(entry)
+
+    return sorted(rows_by_group.values(), key=lambda s: s["timestamp"])
+
+
+def _is_bid_side(side: str) -> bool:
+    """True for bid/buy, False for ask/sell; any other value raises ``ValueError``."""
+    normalized = side.strip().lower()
+    if normalized in ("bid", "buy"):
+        return True
+    if normalized in ("ask", "sell"):
+        return False
+    raise ValueError(f"Invalid order book diff side {side!r}; expected bid, buy, ask or sell")
+
+
+def _diff_quantity(raw: object) -> Decimal:
+    """Parse a diff quantity; negative sizes are rejected (zero deletes the level)."""
+    try:
+        quantity = Decimal(str(raw))
+    except InvalidOperation as err:
+        raise ValueError(f"Invalid order book diff quantity {raw!r}") from err
+    if not quantity.is_finite():
+        raise ValueError(f"Non-finite order book diff quantity {quantity}")
+    if quantity < 0:
+        raise ValueError(f"Negative order book diff quantity {quantity}; use 0 to delete a level")
+    return quantity
+
+
+def _require_pair(pair: str) -> str:
+    if not pair or not pair.strip():
+        raise ValueError(
+            "Order book diffs need a trading pair: pass trading_pair or add a trading_pair column"
+        )
+    return pair
+
+
+def load_order_book_diffs_csv(path: Path, trading_pair: str = "") -> list[dict]:
+    """Load incremental order book updates from CSV.
+
+    Expected columns: timestamp, side, price, quantity (absolute size; 0 deletes the level).
+    Groups by timestamp.
+
+    Returns list of dicts: {timestamp, trading_pair, bid_diffs: [...], ask_diffs: [...]}
+    """
+    rows_by_ts: dict[tuple[float, str], dict] = {}
+
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            ts = float(row["timestamp"])
+            pair = _require_pair(trading_pair or row.get("trading_pair", "") or "")
+            group = (ts, pair)
+            if group not in rows_by_ts:
+                rows_by_ts[group] = {
+                    "timestamp": ts,
+                    "trading_pair": pair,
+                    "bid_diffs": [],
+                    "ask_diffs": [],
+                }
+            entry = (Decimal(row["price"]), _diff_quantity(row["quantity"]))
+            key = "bid_diffs" if _is_bid_side(row["side"]) else "ask_diffs"
+            rows_by_ts[group][key].append(entry)
+
+    return sorted(rows_by_ts.values(), key=lambda s: s["timestamp"])
+
+
+def load_order_book_diffs_parquet(path: Path, trading_pair: str = "") -> list[dict]:
+    """Load incremental order book updates from a Parquet file.
+
+    Expected columns: timestamp, side, price, quantity. Optional: trading_pair.
+    """
+    try:
+        import pandas as pd
+    except ImportError as err:
+        raise ImportError("pandas is required for Parquet support") from err
+
+    try:
+        df = pd.read_parquet(path)
+    except ImportError as err:
+        raise ImportError(
+            "A Parquet engine is required to read Parquet files: install pyarrow or fastparquet"
+        ) from err
+    rows_by_ts: dict[tuple[float, str], dict] = {}
+    for _, row in df.iterrows():
+        ts = float(row["timestamp"])
+        raw_pair = row.get("trading_pair", "")
+        pair = _require_pair(trading_pair or ("" if pd.isna(raw_pair) else str(raw_pair)))
+        group = (ts, pair)
+        if group not in rows_by_ts:
+            rows_by_ts[group] = {
+                "timestamp": ts,
+                "trading_pair": pair,
+                "bid_diffs": [],
+                "ask_diffs": [],
+            }
+        entry = (Decimal(str(row["price"])), _diff_quantity(row["quantity"]))
+        key = "bid_diffs" if _is_bid_side(str(row["side"])) else "ask_diffs"
+        rows_by_ts[group][key].append(entry)
 
     return sorted(rows_by_ts.values(), key=lambda s: s["timestamp"])
 
@@ -177,7 +278,8 @@ def auto_load(path: Path, data_type: str, trading_pair: str = "") -> list[dict]:
 
     Args:
         path: Path to CSV or Parquet file.
-        data_type: One of "trades", "candles", "order_book_snapshots".
+        data_type: One of "trades", "candles", "order_book_snapshots",
+            "order_book_diffs".
         trading_pair: Override trading pair for all records.
     """
     suffix = path.suffix.lower()
@@ -187,6 +289,8 @@ def auto_load(path: Path, data_type: str, trading_pair: str = "") -> list[dict]:
         ("candles", ".csv"): load_candles_csv,
         ("candles", ".parquet"): load_candles_parquet,
         ("order_book_snapshots", ".csv"): load_order_book_snapshots_csv,
+        ("order_book_diffs", ".csv"): load_order_book_diffs_csv,
+        ("order_book_diffs", ".parquet"): load_order_book_diffs_parquet,
     }
     loader = loaders.get((data_type, suffix))
     if loader is None:
