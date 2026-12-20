@@ -6,7 +6,17 @@ application, incremental diffs, and trade impact.
 
 from __future__ import annotations
 
-from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Decimal, localcontext
+from decimal import (
+    MAX_EMAX,
+    MAX_PREC,
+    MIN_EMIN,
+    Decimal,
+    Inexact,
+    Rounded,
+    Subnormal,
+    Underflow,
+    localcontext,
+)
 
 from market_simulator.core.types import PriceType, TradeType
 
@@ -14,7 +24,12 @@ _MAX_EXACT_PREC = 1000
 
 
 def _exact_sub(a: Decimal, b: Decimal) -> Decimal:
-    """Subtract without context rounding (a tiny debit must not vanish)."""
+    """Subtract without context rounding (a tiny debit must not vanish).
+
+    A residue below Etiny is dust and is clamped to zero (the level is then fully
+    consumed). If the precision cap (``_MAX_EXACT_PREC``) would force rounding of
+    the result, raise ``ArithmeticError`` rather than silently losing a debit.
+    """
     if b.is_zero() and a.is_finite():
         return a
     if not (a.is_finite() and b.is_finite()):
@@ -25,7 +40,17 @@ def _exact_sub(a: Decimal, b: Decimal) -> Decimal:
         ctx.prec = min(digits + span + 2, _MAX_EXACT_PREC, MAX_PREC)
         ctx.Emax = MAX_EMAX
         ctx.Emin = MIN_EMIN
-        return a - b
+        ctx.clear_flags()
+        for signal in (Inexact, Rounded, Underflow, Subnormal):
+            ctx.traps[signal] = False
+        result = a - b
+        if ctx.flags[Underflow]:
+            return Decimal(0)
+        if ctx.flags[Inexact]:
+            raise ArithmeticError(
+                f"cannot debit {b} from {a} exactly within {_MAX_EXACT_PREC} digits"
+            )
+        return result
 
 
 class SimulatedOrderBook:
@@ -147,25 +172,40 @@ class SimulatedOrderBook:
             side: BUY means the aggressor bought (removes ask liquidity),
                   SELL means the aggressor sold (removes bid liquidity).
         """
-        self._last_trade_price = price
+        plan = self.plan_debits(((price, amount),), side)
+        self.commit_debits(plan, side, price)
 
-        if side == TradeType.BUY:
-            # Buyer aggressor consumes asks
-            if price in self._asks:
-                remaining = _exact_sub(self._asks[price], amount)
-                if remaining <= 0:
-                    del self._asks[price]
-                else:
-                    self._asks[price] = remaining
-        else:
-            # Seller aggressor consumes bids
-            if price in self._bids:
-                remaining = _exact_sub(self._bids[price], amount)
-                if remaining <= 0:
-                    del self._bids[price]
-                else:
-                    self._bids[price] = remaining
+    def plan_debits(
+        self, levels: tuple[tuple[Decimal, Decimal], ...], side: TradeType
+    ) -> dict[Decimal, Decimal]:
+        """Compute the post-debit quantity per level without mutating the book.
 
+        Raises (leaving the book untouched) if any debit cannot be computed.
+        A remaining quantity <= 0 means the level is removed on commit.
+        """
+        book = self._asks if side == TradeType.BUY else self._bids
+        plan: dict[Decimal, Decimal] = {}
+        for level_price, level_qty in levels:
+            current = plan.get(level_price, book.get(level_price))
+            if current is None:
+                continue
+            plan[level_price] = _exact_sub(current, level_qty)
+        return plan
+
+    def commit_debits(
+        self,
+        plan: dict[Decimal, Decimal],
+        side: TradeType,
+        last_trade_price: Decimal,
+    ) -> None:
+        """Apply a plan from :meth:`plan_debits` and record the last trade price."""
+        book = self._asks if side == TradeType.BUY else self._bids
+        for level_price, remaining in plan.items():
+            if remaining <= 0:
+                book.pop(level_price, None)
+            else:
+                book[level_price] = remaining
+        self._last_trade_price = last_trade_price
         self._invalidate_cache()
 
     def get_depth(self, side: TradeType, levels: int = 10) -> list[tuple[Decimal, Decimal]]:

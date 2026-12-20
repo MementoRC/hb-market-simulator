@@ -271,6 +271,59 @@ def test_triggered_conditional_fill_does_not_let_next_order_reuse_depth() -> Non
     assert fills == [(D("98"), D("2")), (D("95"), D("1"))]
 
 
+def test_failed_book_debit_leaves_state_untouched_and_emits_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import market_simulator.simulator.order_book as ob
+
+    ex, fills = _exchange(
+        OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("101"), D("1")), (D("103"), D("1"))]
+    )
+    completed: list[object] = []
+    ex.add_listener(MarketEvent.BuyOrderCompleted, completed.append)
+    balances_before = dict(ex.get_all_balances())
+    asks_before = _asks(ex)
+    last_before = ex.get_order_book(PAIR).last_trade_price
+
+    real = ob._exact_sub
+    calls: list[int] = []
+
+    def flaky(a: Decimal, b: Decimal) -> Decimal:
+        calls.append(1)
+        if len(calls) == 2:  # first level debit succeeds, second raises
+            raise ArithmeticError("forced")
+        return real(a, b)
+
+    monkeypatch.setattr(ob, "_exact_sub", flaky)
+    with pytest.raises(ArithmeticError):
+        _buy(ex, "2")
+
+    assert len(calls) == 2
+    assert fills == [] and completed == []
+    assert ex.get_all_balances() == balances_before
+    assert _asks(ex) == asks_before
+    assert ex.get_order_book(PAIR).last_trade_price == last_before
+    for order in ex.in_flight_orders.values():
+        assert order.filled_amount == D("0")
+
+
+def test_precision_cap_raises_and_leaves_state_untouched() -> None:
+    huge = D("1E+1500")
+    levels = ((D("101"), D("1E-1500")), (D("103"), D("1")))
+    ex, fills = _exchange(
+        _StubEngine(MatchResult(D("102"), D("1"), consumed_levels=levels)),
+        [(D("99"), D("5"))],
+        [(D("101"), huge), (D("103"), D("1"))],
+    )
+    balances_before = dict(ex.get_all_balances())
+    asks_before = _asks(ex)
+    with pytest.raises(ArithmeticError):
+        _buy(ex, "1")
+    assert fills == []
+    assert ex.get_all_balances() == balances_before
+    assert _asks(ex) == asks_before
+
+
 def test_match_result_consumed_levels_defaults_to_none() -> None:
     assert MatchResult(fill_price=D("1"), fill_amount=D("1")).consumed_levels is None
 
