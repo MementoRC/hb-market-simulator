@@ -6,9 +6,20 @@ application, incremental diffs, and trade impact.
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from market_simulator.core.types import PriceType, TradeType
+
+
+def _exact_sub(a: Decimal, b: Decimal) -> Decimal:
+    """Subtract without context rounding (a tiny debit must not vanish)."""
+    if not (a.is_finite() and b.is_finite()):
+        return a - b
+    span = abs(a.adjusted() - b.adjusted())
+    digits = max(len(a.as_tuple().digits), len(b.as_tuple().digits))
+    with localcontext() as ctx:
+        ctx.prec = digits + span + 2
+        return a - b
 
 
 class SimulatedOrderBook:
@@ -135,7 +146,7 @@ class SimulatedOrderBook:
         if side == TradeType.BUY:
             # Buyer aggressor consumes asks
             if price in self._asks:
-                remaining = self._asks[price] - amount
+                remaining = _exact_sub(self._asks[price], amount)
                 if remaining <= 0:
                     del self._asks[price]
                 else:
@@ -143,7 +154,7 @@ class SimulatedOrderBook:
         else:
             # Seller aggressor consumes bids
             if price in self._bids:
-                remaining = self._bids[price] - amount
+                remaining = _exact_sub(self._bids[price], amount)
                 if remaining <= 0:
                     del self._bids[price]
                 else:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from enum import Enum
 from typing import Any
 
@@ -37,6 +37,38 @@ from market_simulator.simulator.trigger_engine import (
 )
 
 logger = logging.getLogger(__name__)
+
+_EXACT_PRECISION = 120
+
+
+def _trim_levels(
+    levels: tuple[tuple[Decimal, Decimal], ...],
+    fill_amount: Decimal,
+    fill_price: Decimal,
+) -> tuple[tuple[tuple[Decimal, Decimal], ...], Decimal]:
+    """Trim a depth breakdown to the applied fill qty, in walk order (best price first).
+
+    Full levels are kept until the quantity is used up, then one partial level, then
+    nothing. If the breakdown exceeded ``fill_amount`` (the fill was capped), the price
+    becomes the VWAP of the trimmed levels; otherwise ``fill_price`` is returned as is.
+    """
+    kept: list[tuple[Decimal, Decimal]] = []
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_PRECISION
+        remaining = fill_amount
+        total = Decimal("0")
+        cost = Decimal("0")
+        for price, qty in levels:
+            total += qty
+            take = min(qty, remaining)
+            if take > 0:
+                kept.append((price, take))
+                cost += price * take
+                remaining -= take
+        capped = total > fill_amount
+    if capped and kept:
+        fill_price = cost / (fill_amount - remaining)
+    return tuple(kept), fill_price
 
 
 # ---------------------------------------------------------------------------
@@ -443,7 +475,7 @@ class SimulatedExchange:
                 order,
                 result.fill_price,
                 result.fill_amount,
-                consumed_levels=result.consumed_levels,
+                consumed_levels=getattr(result, "consumed_levels", None),
             )
 
     def process_trade(
@@ -583,7 +615,7 @@ class SimulatedExchange:
                         order,
                         result.fill_price,
                         result.fill_amount,
-                        consumed_levels=result.consumed_levels,
+                        consumed_levels=getattr(result, "consumed_levels", None),
                     )
 
         return order.client_order_id
@@ -712,6 +744,8 @@ class SimulatedExchange:
         fill_amount = min(fill_amount, order.remaining_amount)
         if fill_amount <= 0:
             return
+        if consumed_levels is not None:
+            consumed_levels, fill_price = _trim_levels(consumed_levels, fill_amount, fill_price)
         self._last_fill_epoch[order.client_order_id] = self._record_epoch
         now = self._current_timestamp if timestamp is None else timestamp
         # Calculate fee
@@ -790,10 +824,13 @@ class SimulatedExchange:
         # Apply trade to order book (consume liquidity)
         order_book = self._order_books.get(order.trading_pair)
         if order_book and apply_to_book:
-            if consumed_levels:
+            if consumed_levels is not None:
+                # An explicit breakdown (even an empty one) is authoritative: debit exactly
+                # those levels. An empty breakdown debits nothing, because falling back to a
+                # single debit at fill_price could hit a level the matcher never consumed.
                 for level_price, level_qty in consumed_levels:
                     order_book.apply_trade(level_price, level_qty, order.trade_type)
-                # Last trade price stays the reported (VWAP) fill price; zero qty debits nothing.
-                order_book.apply_trade(fill_price, Decimal("0"), order.trade_type)
+                # Last trade price is the reported (VWAP) fill price; levels stay untouched.
+                order_book.record_trade_price(fill_price)
             else:
                 order_book.apply_trade(fill_price, fill_amount, order.trade_type)

@@ -140,6 +140,117 @@ def test_engine_without_breakdown_uses_single_price_debit() -> None:
     assert _asks(ex) == {D("101"): D("3"), D("103"): D("1")}
 
 
+class _StubEngine(MatchingEngine):
+    """Pluggable matcher reporting a fixed price/qty and breakdown (any object shape)."""
+
+    def __init__(self, result: object) -> None:
+        self._result = result
+
+    def check_and_match(self, order: InFlightOrder, order_book: SimulatedOrderBook) -> MatchResult:
+        return self._result  # type: ignore[return-value]
+
+
+def test_capped_fill_debits_only_applied_qty_in_walk_order() -> None:
+    # Breakdown sums to 3 but the order only wants 2: cap trims to 101:1 + 103:1.
+    levels = ((D("101"), D("1")), (D("103"), D("2")), (D("105"), D("1")))
+    ex, fills = _exchange(
+        _StubEngine(MatchResult(D("104"), D("3"), consumed_levels=levels)),
+        [(D("99"), D("5"))],
+        [(D("101"), D("1")), (D("103"), D("2")), (D("105"), D("1"))],
+    )
+    before = _asks(ex)
+    _buy(ex, "2")
+    after = _asks(ex)
+    assert after == {D("103"): D("1"), D("105"): D("1")}
+    debited = sum(before[p] - after.get(p, D("0")) for p in before)
+    assert debited == sum(a for _, a in fills) == D("2")
+
+
+def test_capped_fill_price_is_vwap_of_trimmed_levels() -> None:
+    levels = ((D("101"), D("1")), (D("103"), D("2")))
+    ex, fills = _exchange(
+        _StubEngine(MatchResult(D("104"), D("3"), consumed_levels=levels)),
+        [(D("99"), D("5"))],
+        [(D("101"), D("1")), (D("103"), D("2"))],
+    )
+    _buy(ex, "2")
+    assert fills == [(D("102"), D("2"))]
+    assert ex.get_order_book(PAIR).last_trade_price == D("102")
+
+
+def test_tiny_partial_debit_reduces_large_level() -> None:
+    book = SimulatedOrderBook(PAIR)
+    book.apply_snapshot(bids=[], asks=[(D("101"), D("10"))])
+    book.apply_trade(D("101"), D("1E-28"), TradeType.BUY)
+    level = dict(book.get_depth(TradeType.SELL))[D("101")]
+    assert level < D("10")
+    assert level == D("9.9999999999999999999999999999")
+
+
+def test_vwap_price_matching_existing_level_leaves_that_level_alone() -> None:
+    odd = D("5.00000000000000000000000000001")  # 30 digits: any rounding would alter it
+    levels = ((D("101"), D("1")), (D("103"), D("1")))
+    ex, _ = _exchange(
+        _StubEngine(MatchResult(D("102"), D("2"), consumed_levels=levels)),
+        [(D("99"), D("5"))],
+        [(D("101"), D("1")), (D("102"), odd), (D("103"), D("1"))],
+    )
+    _buy(ex, "2")
+    assert _asks(ex) == {D("102"): odd}
+    assert ex.get_order_book(PAIR).last_trade_price == D("102")
+
+
+def test_duck_typed_result_without_consumed_levels_uses_fallback() -> None:
+    class _Duck:
+        fill_price = D("101")
+        fill_amount = D("2")
+        is_partial = False
+
+    ex, fills = _exchange(
+        _StubEngine(_Duck()), [(D("99"), D("5"))], [(D("101"), D("5")), (D("103"), D("1"))]
+    )
+    _buy(ex, "2")
+    assert fills == [(D("101"), D("2"))]
+    assert _asks(ex) == {D("101"): D("3"), D("103"): D("1")}
+
+
+def test_explicit_empty_breakdown_debits_nothing() -> None:
+    # A level exists at the reported price, but the matcher said it consumed none.
+    ex, fills = _exchange(
+        _StubEngine(MatchResult(D("101"), D("2"), consumed_levels=())),
+        [(D("99"), D("5"))],
+        [(D("101"), D("5"))],
+    )
+    _buy(ex, "2")
+    assert fills == [(D("101"), D("2"))]
+    assert _asks(ex) == {D("101"): D("5")}
+    assert ex.get_order_book(PAIR).last_trade_price == D("101")
+
+
+def test_limit_crossing_fill_does_not_let_next_order_reuse_depth() -> None:
+    ex, fills = _exchange(
+        OrderBookDepthEngine(),
+        [(D("99"), D("5"))],
+        [(D("101"), D("1")), (D("103"), D("1")), (D("105"), D("5"))],
+    )
+    ex.buy(PAIR, D("2"), OrderType.LIMIT, D("110"))
+    ex.process_tick(1.0)
+    _buy(ex, "1")
+    assert fills == [(D("102"), D("2")), (D("105"), D("1"))]
+
+
+def test_triggered_conditional_fill_does_not_let_next_order_reuse_depth() -> None:
+    ex, fills = _exchange(
+        OrderBookDepthEngine(),
+        [(D("99"), D("1")), (D("97"), D("1")), (D("95"), D("5"))],
+        [(D("110"), D("5"))],
+    )
+    ex.sell(PAIR, D("2"), OrderType.STOP_LOSS, D("0"), trigger_price=D("99"))
+    ex.process_tick(1.0)
+    _sell(ex, "1")
+    assert fills == [(D("98"), D("2")), (D("95"), D("1"))]
+
+
 def test_match_result_consumed_levels_defaults_to_none() -> None:
     assert MatchResult(fill_price=D("1"), fill_amount=D("1")).consumed_levels is None
 
