@@ -779,6 +779,21 @@ class SimulatedExchange:
         order.update_with_fill(fill_price, fill_amount, fee_amount)
         order.last_update_timestamp = now
 
+        # Apply trade to order book (consume liquidity) BEFORE emitting events, so a
+        # listener that submits an order synchronously sees only the residual book.
+        order_book = self._order_books.get(order.trading_pair)
+        if order_book and apply_to_book:
+            if consumed_levels is not None:
+                # An explicit breakdown (even an empty one) is authoritative: debit exactly
+                # those levels. An empty breakdown debits nothing, because falling back to a
+                # single debit at fill_price could hit a level the matcher never consumed.
+                for level_price, level_qty in consumed_levels:
+                    order_book.apply_trade(level_price, level_qty, order.trade_type)
+                # Last trade price is the reported (VWAP) fill price; levels stay untouched.
+                order_book.record_trade_price(fill_price)
+            else:
+                order_book.apply_trade(fill_price, fill_amount, order.trade_type)
+
         # Generate trade ID
         self._trade_counter += 1
         trade_id = f"TRADE-{self._trade_counter:08d}"
@@ -820,17 +835,3 @@ class SimulatedExchange:
                     fee_currency=fee_currency,
                 ),
             )
-
-        # Apply trade to order book (consume liquidity)
-        order_book = self._order_books.get(order.trading_pair)
-        if order_book and apply_to_book:
-            if consumed_levels is not None:
-                # An explicit breakdown (even an empty one) is authoritative: debit exactly
-                # those levels. An empty breakdown debits nothing, because falling back to a
-                # single debit at fill_price could hit a level the matcher never consumed.
-                for level_price, level_qty in consumed_levels:
-                    order_book.apply_trade(level_price, level_qty, order.trade_type)
-                # Last trade price is the reported (VWAP) fill price; levels stay untouched.
-                order_book.record_trade_price(fill_price)
-            else:
-                order_book.apply_trade(fill_price, fill_amount, order.trade_type)

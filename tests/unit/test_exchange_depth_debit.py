@@ -69,6 +69,26 @@ def test_buy_spanning_levels_removes_both_ask_levels() -> None:
     assert _asks(ex) == {}
 
 
+def test_nested_market_order_from_fill_handler_sees_residual_book() -> None:
+    ex, fills = _exchange(
+        OrderBookDepthEngine(),
+        [(D("99"), D("5"))],
+        [(D("101"), D("1")), (D("103"), D("1")), (D("105"), D("5"))],
+    )
+    placed: list[bool] = []
+
+    def on_fill(_event: object) -> None:
+        if not placed:
+            placed.append(True)
+            _buy(ex, "1")
+
+    ex.add_listener(MarketEvent.OrderFilled, on_fill)
+    _buy(ex, "2")
+    # The nested order must not reuse the consumed 101/103 levels.
+    assert fills == [(D("102"), D("2")), (D("105"), D("1"))]
+    assert _asks(ex) == {D("105"): D("4")}
+
+
 def test_buy_partial_last_level_reduced() -> None:
     ex, fills = _exchange(
         OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("101"), D("1")), (D("103"), D("2"))]

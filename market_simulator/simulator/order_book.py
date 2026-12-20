@@ -6,19 +6,25 @@ application, incremental diffs, and trade impact.
 
 from __future__ import annotations
 
-from decimal import Decimal, localcontext
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Decimal, localcontext
 
 from market_simulator.core.types import PriceType, TradeType
+
+_MAX_EXACT_PREC = 1000
 
 
 def _exact_sub(a: Decimal, b: Decimal) -> Decimal:
     """Subtract without context rounding (a tiny debit must not vanish)."""
+    if b.is_zero() and a.is_finite():
+        return a
     if not (a.is_finite() and b.is_finite()):
         return a - b
     span = abs(a.adjusted() - b.adjusted())
     digits = max(len(a.as_tuple().digits), len(b.as_tuple().digits))
     with localcontext() as ctx:
-        ctx.prec = digits + span + 2
+        ctx.prec = min(digits + span + 2, _MAX_EXACT_PREC, MAX_PREC)
+        ctx.Emax = MAX_EMAX
+        ctx.Emin = MIN_EMIN
         return a - b
 
 
