@@ -138,16 +138,27 @@ class InFlightOrder:
 
     def update_with_fill(self, fill_price: Decimal, fill_amount: Decimal, fee: Decimal) -> None:
         """Apply a fill to this order, updating VWAP and amounts."""
+        self.commit_fill(self.plan_fill(fill_price, fill_amount, fee))
+
+    def plan_fill(
+        self, fill_price: Decimal, fill_amount: Decimal, fee: Decimal
+    ) -> tuple[Decimal, Decimal, Decimal, OrderStatus]:
+        """Compute ``(filled_amount, filled_price, fee_paid, status)`` after a fill, purely."""
         prev_value = self.filled_price * self.filled_amount
         new_value = fill_price * fill_amount
-        self.filled_amount += fill_amount
-        if self.filled_amount > 0:
-            self.filled_price = (prev_value + new_value) / self.filled_amount
-        self.fee_paid += fee
-        if self.filled_amount >= self.amount:
-            self.status = OrderStatus.FILLED
-        else:
-            self.status = OrderStatus.PARTIALLY_FILLED
+        filled_amount = self.filled_amount + fill_amount
+        filled_price = self.filled_price
+        if filled_amount > 0:
+            filled_price = (prev_value + new_value) / filled_amount
+        fee_paid = self.fee_paid + fee
+        status = (
+            OrderStatus.FILLED if filled_amount >= self.amount else OrderStatus.PARTIALLY_FILLED
+        )
+        return filled_amount, filled_price, fee_paid, status
+
+    def commit_fill(self, plan: tuple[Decimal, Decimal, Decimal, OrderStatus]) -> None:
+        """Assign a plan from :meth:`plan_fill` (cannot raise)."""
+        self.filled_amount, self.filled_price, self.fee_paid, self.status = plan
 
 
 @dataclass

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import MIN_EMIN, Decimal
 
 import pytest
 
-from market_simulator.simulator.order_book import _exact_sub
+from market_simulator.core.types import TradeType
+from market_simulator.simulator.order_book import SimulatedOrderBook, _exact_sub
 
 
 def test_zero_debit_returns_level_unchanged() -> None:
@@ -30,6 +31,65 @@ def test_sub_etiny_residue_is_clamped_to_zero() -> None:
     a = Decimal("3E-1500000000000000000")
     b = Decimal("2E-1500000000000000000")
     assert _exact_sub(a, b) == 0
+
+
+def test_inexact_subnormal_residue_above_etiny_raises() -> None:
+    # prec = digits(2) + span(0) + 2 = 4, so Etiny = MIN_EMIN - 3. The exact residue
+    # 1.5 * 10**Etiny lies between Etiny and 2*Etiny: not dust, but not representable.
+    etiny = MIN_EMIN - 3
+    a = Decimal(f"25E{etiny - 1}")
+    b = Decimal(f"10E{etiny - 1}")
+    with pytest.raises(ArithmeticError):
+        _exact_sub(a, b)
+
+
+def test_residue_just_below_etiny_is_zero() -> None:
+    etiny = MIN_EMIN - 3
+    a = Decimal(f"15E{etiny - 1}")
+    b = Decimal(f"10E{etiny - 1}")  # residue 0.5 * 10**Etiny
+    assert _exact_sub(a, b) == 0
+
+
+def _book() -> SimulatedOrderBook:
+    book = SimulatedOrderBook("BTC-USDT")
+    book.apply_snapshot(
+        bids=[(Decimal("99"), Decimal("1"))],
+        asks=[(Decimal("101"), Decimal("1")), (Decimal("103"), Decimal("2"))],
+    )
+    return book
+
+
+def test_plan_skips_further_debits_to_a_consumed_level() -> None:
+    book = _book()
+    plan = book.plan_debits(
+        ((Decimal("101"), Decimal("1")), (Decimal("101"), Decimal("1"))), TradeType.BUY
+    )
+    assert plan == {Decimal("101"): Decimal("0")}  # not -1: second debit skipped
+    sequential = _book()
+    sequential.apply_trade(Decimal("101"), Decimal("1"), TradeType.BUY)
+    sequential.apply_trade(Decimal("101"), Decimal("1"), TradeType.BUY)
+    book.commit_debits(plan, TradeType.BUY, Decimal("101"))
+    assert book.get_depth(TradeType.SELL) == sequential.get_depth(TradeType.SELL)
+
+
+@pytest.mark.parametrize("qty", ["0", "-1"])
+def test_plan_rejects_non_positive_quantity(qty: str) -> None:
+    book = _book()
+    with pytest.raises(ValueError):
+        book.plan_debits(((Decimal("101"), Decimal(qty)),), TradeType.BUY)
+
+
+@pytest.mark.parametrize("bad", ["NaN", "sNaN", "Infinity"])
+def test_plan_rejects_non_finite_and_leaves_book_and_cache_unchanged(bad: str) -> None:
+    book = _book()
+    before = book.get_depth(TradeType.SELL)  # populates the sorted cache
+    levels = ((Decimal("101"), Decimal("1")), (Decimal("103"), Decimal(bad)))
+    with pytest.raises(ValueError):
+        book.plan_debits(levels, TradeType.BUY)
+    bad_price = ((Decimal("101"), Decimal("1")), (Decimal(bad), Decimal("1")))
+    with pytest.raises(ValueError):
+        book.plan_debits(bad_price, TradeType.BUY)
+    assert book.get_depth(TradeType.SELL) == before
 
 
 def test_dust_level_is_removed_by_apply_trade() -> None:

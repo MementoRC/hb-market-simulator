@@ -99,31 +99,58 @@ class BalanceManager:
           - Credit quote_currency (price * amount)
           - Debit fee from fee_currency
         """
+        plan = self.plan_fill(
+            base_currency, quote_currency, amount, price, fee_amount, fee_currency, is_buy
+        )
+        self.commit_fill(plan)
+
+    def plan_fill(
+        self,
+        base_currency: str,
+        quote_currency: str,
+        amount: Decimal,
+        price: Decimal,
+        fee_amount: Decimal,
+        fee_currency: str,
+        is_buy: bool,
+    ) -> dict[str, tuple[Decimal, Decimal]]:
+        """Compute the post-fill ``(total, locked)`` per currency without mutating state.
+
+        All arithmetic (which may raise under a trapping decimal context) happens
+        here; :meth:`commit_fill` only assigns the results and cannot raise.
+        """
+        work: dict[str, tuple[Decimal, Decimal]] = {}
+
+        def get(currency: str) -> tuple[Decimal, Decimal]:
+            if currency in work:
+                return work[currency]
+            bal = self._balances.get(currency)
+            return (bal.total, bal.locked) if bal else (Decimal("0"), Decimal("0"))
+
         quote_value = price * amount
-
         if is_buy:
-            # Release locked quote and debit
-            self._ensure_balance(quote_currency)
-            self._balances[quote_currency].locked -= quote_value
-            self._balances[quote_currency].total -= quote_value
-
-            # Credit base
-            self._ensure_balance(base_currency)
-            self._balances[base_currency].total += amount
+            total, locked = get(quote_currency)
+            work[quote_currency] = (total - quote_value, locked - quote_value)
+            total, locked = get(base_currency)
+            work[base_currency] = (total + amount, locked)
         else:
-            # Release locked base and debit
-            self._ensure_balance(base_currency)
-            self._balances[base_currency].locked -= amount
-            self._balances[base_currency].total -= amount
+            total, locked = get(base_currency)
+            work[base_currency] = (total - amount, locked - amount)
+            total, locked = get(quote_currency)
+            work[quote_currency] = (total + quote_value, locked)
 
-            # Credit quote
-            self._ensure_balance(quote_currency)
-            self._balances[quote_currency].total += quote_value
-
-        # Debit fee
         if fee_amount > 0:
-            self._ensure_balance(fee_currency)
-            self._balances[fee_currency].total -= fee_amount
+            total, locked = get(fee_currency)
+            work[fee_currency] = (total - fee_amount, locked)
+        return work
+
+    def commit_fill(self, plan: dict[str, tuple[Decimal, Decimal]]) -> None:
+        """Assign a plan from :meth:`plan_fill` (pure assignment, cannot raise)."""
+        for currency, (total, locked) in plan.items():
+            self._ensure_balance(currency)
+            bal = self._balances[currency]
+            bal.total = total
+            bal.locked = locked
 
     def apply_cancel(self, currency: str, locked_amount: Decimal) -> None:
         """Release collateral on order cancellation."""

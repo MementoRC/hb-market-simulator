@@ -10,6 +10,7 @@ from decimal import (
     MAX_EMAX,
     MAX_PREC,
     MIN_EMIN,
+    ROUND_DOWN,
     Decimal,
     Inexact,
     Rounded,
@@ -40,11 +41,14 @@ def _exact_sub(a: Decimal, b: Decimal) -> Decimal:
         ctx.prec = min(digits + span + 2, _MAX_EXACT_PREC, MAX_PREC)
         ctx.Emax = MAX_EMAX
         ctx.Emin = MIN_EMIN
+        # ROUND_DOWN: an inexact result rounds to zero only if its true magnitude is
+        # below Etiny; anything at or above Etiny stays nonzero and is caught below.
+        ctx.rounding = ROUND_DOWN
         ctx.clear_flags()
         for signal in (Inexact, Rounded, Underflow, Subnormal):
             ctx.traps[signal] = False
         result = a - b
-        if ctx.flags[Underflow]:
+        if ctx.flags[Inexact] and ctx.flags[Underflow] and result.is_zero():
             return Decimal(0)
         if ctx.flags[Inexact]:
             raise ArithmeticError(
@@ -180,16 +184,28 @@ class SimulatedOrderBook:
     ) -> dict[Decimal, Decimal]:
         """Compute the post-debit quantity per level without mutating the book.
 
-        Raises (leaving the book untouched) if any debit cannot be computed.
-        A remaining quantity <= 0 means the level is removed on commit.
+        Raises (leaving the book untouched) if any debit cannot be computed:
+        ``ValueError`` for a non-finite price/quantity or a quantity <= 0,
+        ``ArithmeticError`` if a debit cannot be made exactly. Everything that can
+        raise happens here, so :meth:`commit_debits` cannot fail partway.
+        A remaining quantity <= 0 means the level is removed on commit; further
+        debits to a level already consumed in this plan are skipped, exactly as
+        sequential :meth:`apply_trade` calls would skip a deleted level.
         """
         book = self._asks if side == TradeType.BUY else self._bids
         plan: dict[Decimal, Decimal] = {}
         for level_price, level_qty in levels:
+            if not (level_price.is_finite() and level_qty.is_finite()):
+                raise ValueError(f"non-finite level in debit: {level_price} x {level_qty}")
+            if level_qty <= 0:
+                raise ValueError(f"debit quantity must be positive: {level_price} x {level_qty}")
             current = plan.get(level_price, book.get(level_price))
-            if current is None:
+            if current is None or current <= 0:
                 continue
-            plan[level_price] = _exact_sub(current, level_qty)
+            remaining = _exact_sub(current, level_qty)
+            if not remaining.is_finite():
+                raise ValueError(f"non-finite remaining at level {level_price}: {remaining}")
+            plan[level_price] = remaining
         return plan
 
     def commit_debits(

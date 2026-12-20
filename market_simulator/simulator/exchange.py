@@ -71,6 +71,22 @@ def _trim_levels(
     return tuple(kept), fill_price
 
 
+@dataclass
+class _FillPlan:
+    """Every precomputed value of a fill; committing it is assignment only."""
+
+    fill_price: Decimal
+    fill_amount: Decimal
+    fee: TradeFee
+    fee_currency: str
+    now: float
+    balance_plan: dict[str, tuple[Decimal, Decimal]]
+    order_plan: tuple[Decimal, Decimal, Decimal, OrderStatus]
+    order_book: SimulatedOrderBook | None
+    book_plan: dict[Decimal, Decimal] | None
+    completed_quote_amount: Decimal
+
+
 # ---------------------------------------------------------------------------
 # Event payload dataclasses (mirrors hummingbot event classes)
 # ---------------------------------------------------------------------------
@@ -540,6 +556,12 @@ class SimulatedExchange:
             if trigger_price is not None:
                 trigger_price = rule.quantize_order_price(trigger_price)
 
+        # A market order matches immediately: validate the whole fill (book debits,
+        # fee, balances) before creating the order, locking collateral or emitting
+        # anything, so a failure leaves no half-placed order behind.
+        if order_type == OrderType.MARKET:
+            self._validate_market_fill(trading_pair, trade_type, amount)
+
         # Create tracked order
         order = self._order_tracker.create_order(
             trading_pair=trading_pair,
@@ -620,6 +642,37 @@ class SimulatedExchange:
 
         return order.client_order_id
 
+    def _validate_market_fill(
+        self, trading_pair: str, trade_type: TradeType, amount: Decimal
+    ) -> None:
+        """Dry-run the immediate fill of a would-be market order; raises if it cannot commit.
+
+        Uses an untracked probe order, so no exchange state is touched.
+        """
+        order_book = self._order_books.get(trading_pair)
+        if not order_book:
+            return
+        probe = InFlightOrder(
+            client_order_id="__probe__",
+            trading_pair=trading_pair,
+            order_type=OrderType.MARKET,
+            trade_type=trade_type,
+            amount=amount,
+            price=Decimal("0"),
+            status=OrderStatus.OPEN,
+        )
+        result = self._matching_engine.check_and_match(probe, order_book)
+        if result:
+            self._prepare_fill(
+                probe,
+                result.fill_price,
+                result.fill_amount,
+                None,
+                True,
+                None,
+                getattr(result, "consumed_levels", None),
+            )
+
     def _build_order_book_snapshot(
         self, order_book: SimulatedOrderBook
     ) -> dict[str, Decimal | None]:
@@ -648,6 +701,10 @@ class SimulatedExchange:
         """
         original_order_id = order.client_order_id
         trading_pair = order.trading_pair
+
+        # Validate the market child's immediate fill first: if it cannot commit, the
+        # parent must stay open (not cancelled, collateral still locked, no event).
+        self._validate_market_fill(trading_pair, order.trade_type, order.amount)
 
         # Step 1: Cancel the conditional order and release its locked collateral.
         # Re-use the public cancel() path which handles collateral release and
@@ -741,64 +798,33 @@ class SimulatedExchange:
         ``is_maker`` (None = decide from order type) is forwarded to the fee
         model only when set, so custom FeeModels with the old signature work.
         """
-        fill_amount = min(fill_amount, order.remaining_amount)
-        if fill_amount <= 0:
-            return
-        if consumed_levels is not None:
-            consumed_levels, fill_price = _trim_levels(consumed_levels, fill_amount, fill_price)
-        now = self._current_timestamp if timestamp is None else timestamp
-        # Calculate fee
-        fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
-        fee = self._fee_model.calculate_fee(
-            order.trading_pair,
-            order.trade_type,
-            order.order_type,
-            fill_amount,
+        plan = self._prepare_fill(
+            order,
             fill_price,
-            **fee_kwargs,
+            fill_amount,
+            timestamp,
+            apply_to_book,
+            is_maker,
+            consumed_levels,
         )
-        fee_amount = fee.total_flat_fee
-        fee_currency = order.quote_asset  # Default to quote
+        if plan is None:
+            return
+        fill_price = plan.fill_price
+        fill_amount = plan.fill_amount
+        fee = plan.fee
+        fee_currency = plan.fee_currency
+        now = plan.now
 
-        if fee.flat_fees:
-            fee_currency = fee.flat_fees[0][0]
-
-        # Compute every book debit up front (pure): anything that can raise must do so
-        # before any order/balance/book state is committed, so a failed fill is atomic.
-        order_book = self._order_books.get(order.trading_pair)
-        book_plan: dict[Decimal, Decimal] | None = None
-        book_last_price = fill_price
-        if order_book and apply_to_book:
-            if consumed_levels is not None:
-                # An explicit breakdown (even an empty one) is authoritative: debit exactly
-                # those levels. An empty breakdown debits nothing, because falling back to a
-                # single debit at fill_price could hit a level the matcher never consumed.
-                # Last trade price is the reported (VWAP) fill price; levels stay untouched.
-                book_plan = order_book.plan_debits(consumed_levels, order.trade_type)
-            else:
-                book_plan = order_book.plan_debits(((fill_price, fill_amount),), order.trade_type)
-
+        # Commit: pure assignments only (everything that can raise ran in _prepare_fill).
         self._last_fill_epoch[order.client_order_id] = self._record_epoch
-
-        # Apply fill to balance
-        self._balance_manager.apply_fill(
-            base_currency=order.base_asset,
-            quote_currency=order.quote_asset,
-            amount=fill_amount,
-            price=fill_price,
-            fee_amount=fee_amount,
-            fee_currency=fee_currency,
-            is_buy=order.trade_type == TradeType.BUY,
-        )
-
-        # Update order state
-        order.update_with_fill(fill_price, fill_amount, fee_amount)
+        self._balance_manager.commit_fill(plan.balance_plan)
+        order.commit_fill(plan.order_plan)
         order.last_update_timestamp = now
 
         # Apply trade to order book (consume liquidity) BEFORE emitting events, so a
         # listener that submits an order synchronously sees only the residual book.
-        if order_book and book_plan is not None:
-            order_book.commit_debits(book_plan, order.trade_type, book_last_price)
+        if plan.order_book is not None and plan.book_plan is not None:
+            plan.order_book.commit_debits(plan.book_plan, order.trade_type, fill_price)
 
         # Generate trade ID
         self._trade_counter += 1
@@ -836,8 +862,85 @@ class SimulatedExchange:
                     order_type=order.order_type,
                     trade_type=order.trade_type,
                     base_amount=order.filled_amount,
-                    quote_amount=order.filled_amount * order.filled_price,
+                    quote_amount=plan.completed_quote_amount,
                     fee_amount=order.fee_paid,
                     fee_currency=fee_currency,
                 ),
             )
+
+    def _prepare_fill(
+        self,
+        order: InFlightOrder,
+        fill_price: Decimal,
+        fill_amount: Decimal,
+        timestamp: float | None,
+        apply_to_book: bool,
+        is_maker: bool | None,
+        consumed_levels: tuple[tuple[Decimal, Decimal], ...] | None,
+    ) -> _FillPlan | None:
+        """Compute every new value for a fill without mutating any state.
+
+        Anything that can raise (fee model, decimal arithmetic under a trapping
+        context, book-debit validation) runs here, so a failure leaves the order,
+        balances and book untouched and no event is emitted.
+        """
+        fill_amount = min(fill_amount, order.remaining_amount)
+        if fill_amount <= 0:
+            return None
+        if consumed_levels is not None:
+            consumed_levels, fill_price = _trim_levels(consumed_levels, fill_amount, fill_price)
+        now = self._current_timestamp if timestamp is None else timestamp
+        # Calculate fee
+        fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
+        fee = self._fee_model.calculate_fee(
+            order.trading_pair,
+            order.trade_type,
+            order.order_type,
+            fill_amount,
+            fill_price,
+            **fee_kwargs,
+        )
+        fee_amount = fee.total_flat_fee
+        fee_currency = order.quote_asset  # Default to quote
+
+        if fee.flat_fees:
+            fee_currency = fee.flat_fees[0][0]
+
+        # Compute every book debit up front (pure): anything that can raise must do so
+        # before any order/balance/book state is committed, so a failed fill is atomic.
+        order_book = self._order_books.get(order.trading_pair)
+        book_plan: dict[Decimal, Decimal] | None = None
+        if order_book and apply_to_book:
+            if consumed_levels is not None:
+                # An explicit breakdown (even an empty one) is authoritative: debit exactly
+                # those levels. An empty breakdown debits nothing, because falling back to a
+                # single debit at fill_price could hit a level the matcher never consumed.
+                # Last trade price is the reported (VWAP) fill price; levels stay untouched.
+                book_plan = order_book.plan_debits(consumed_levels, order.trade_type)
+            else:
+                book_plan = order_book.plan_debits(((fill_price, fill_amount),), order.trade_type)
+
+        balance_plan = self._balance_manager.plan_fill(
+            base_currency=order.base_asset,
+            quote_currency=order.quote_asset,
+            amount=fill_amount,
+            price=fill_price,
+            fee_amount=fee_amount,
+            fee_currency=fee_currency,
+            is_buy=order.trade_type == TradeType.BUY,
+        )
+        order_plan = order.plan_fill(fill_price, fill_amount, fee_amount)
+        # OrderCompleted payload value, computed now so no arithmetic runs after commit.
+        completed_quote_amount = order_plan[0] * order_plan[1]
+        return _FillPlan(
+            fill_price=fill_price,
+            fill_amount=fill_amount,
+            fee=fee,
+            fee_currency=fee_currency,
+            now=now,
+            balance_plan=balance_plan,
+            order_plan=order_plan,
+            order_book=order_book if (order_book and apply_to_book) else None,
+            book_plan=book_plan,
+            completed_quote_amount=completed_quote_amount,
+        )

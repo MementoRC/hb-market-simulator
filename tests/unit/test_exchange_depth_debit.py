@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 
 import pytest
 
-from market_simulator.core.events import MarketEvent
+from market_simulator.core.events import MarketEvent, SimulatorEvent
 from market_simulator.core.types import (
     InFlightOrder,
     MatchResult,
@@ -322,6 +322,81 @@ def test_precision_cap_raises_and_leaves_state_untouched() -> None:
     assert fills == []
     assert ex.get_all_balances() == balances_before
     assert _asks(ex) == asks_before
+
+
+_HUGE_QUOTE = D("123456789012345678901234567890")  # 30 digits: any credit exceeds prec 28
+
+
+def _trapping_exchange(
+    bids: list[tuple[Decimal, Decimal]],
+) -> tuple[SimulatedExchange, list[tuple[str, object]]]:
+    ex, _ = _exchange(OrderBookDepthEngine(), bids, [(D("110"), D("5"))])
+    ex._balance_manager.set_initial_balances({"USDT": _HUGE_QUOTE, "BTC": D("100")})
+    events: list[tuple[str, object]] = []
+    for tag in (
+        MarketEvent.OrderFilled,
+        MarketEvent.SellOrderCreated,
+        MarketEvent.SellOrderCompleted,
+        SimulatorEvent.OrderTriggered,
+    ):
+        ex.add_listener(tag, lambda e, t=tag.name: events.append((t, e)))
+    return ex, events
+
+
+def _state(ex: SimulatedExchange) -> tuple[object, ...]:
+    orders = {
+        oid: (o.status, o.filled_amount, o.filled_price, o.fee_paid)
+        for oid, o in ex.in_flight_orders.items()
+    }
+    return (
+        dict(ex.get_all_balances()),
+        ex.get_available_balance("BTC"),
+        ex.get_available_balance("USDT"),
+        orders,
+        _bids(ex),
+        ex.get_order_book(PAIR).last_trade_price,
+    )
+
+
+def test_trapped_inexact_on_commit_values_leaves_everything_unchanged() -> None:
+    # A resting limit sell fills on the tick; the quote credit is inexact under the trap.
+    ex, events = _trapping_exchange([(D("101"), D("5"))])
+    ex.sell(PAIR, D("1"), OrderType.LIMIT, D("100"))
+    events.clear()
+    before = _state(ex)
+    with localcontext() as ctx:
+        ctx.traps[Inexact] = True
+        with pytest.raises(Inexact):
+            ex.process_tick(1.0)
+    assert _state(ex) == before
+    assert events == []
+
+
+def test_failed_market_order_leaves_no_order_collateral_or_event() -> None:
+    ex, events = _trapping_exchange([(D("101"), D("5"))])
+    before = _state(ex)
+    with localcontext() as ctx:
+        ctx.traps[Inexact] = True
+        with pytest.raises(Inexact):
+            _sell(ex, "1")
+    assert ex._order_tracker.all_orders == {}
+    assert _state(ex) == before
+    assert events == []
+
+
+def test_failed_conditional_child_fill_keeps_parent_open() -> None:
+    ex, events = _trapping_exchange([(D("99"), D("1")), (D("97"), D("1")), (D("95"), D("5"))])
+    ex.sell(PAIR, D("2"), OrderType.STOP_LOSS, D("0"), trigger_price=D("99"))
+    events.clear()
+    before = _state(ex)
+    with localcontext() as ctx:
+        ctx.traps[Inexact] = True
+        with pytest.raises(Inexact):
+            ex.process_tick(1.0)
+    assert _state(ex) == before
+    (parent,) = ex.in_flight_orders.values()
+    assert parent.status == OrderStatus.OPEN
+    assert events == []
 
 
 def test_match_result_consumed_levels_defaults_to_none() -> None:
