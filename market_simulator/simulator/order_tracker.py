@@ -101,6 +101,11 @@ class OrderTracker:
             return order
         return None
 
+    def discard_order(self, client_order_id: str) -> None:
+        """Unregister an order entirely (rollback of a placement that never became visible)."""
+        if self._orders.pop(client_order_id, None) is not None and self._on_remove is not None:
+            self._on_remove(client_order_id)
+
     def fail_order(self, client_order_id: str, timestamp: float = 0.0) -> InFlightOrder | None:
         """Mark an order as failed."""
         order = self._orders.get(client_order_id)

@@ -197,8 +197,12 @@ class SimulatedOrderBook:
         for level_price, level_qty in levels:
             if not (level_price.is_finite() and level_qty.is_finite()):
                 raise ValueError(f"non-finite level in debit: {level_price} x {level_qty}")
-            if level_qty <= 0:
-                raise ValueError(f"debit quantity must be positive: {level_price} x {level_qty}")
+            if level_qty < 0:
+                raise ValueError(
+                    f"debit quantity must not be negative: {level_price} x {level_qty}"
+                )
+            if level_qty == 0:
+                continue  # no-op debit (the trade price is still recorded on commit)
             current = plan.get(level_price, book.get(level_price))
             if current is None or current <= 0:
                 continue

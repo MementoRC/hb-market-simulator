@@ -70,6 +70,17 @@ class BalanceManager:
         bal.locked += amount
         return True
 
+    def get_locked(self, currency: str) -> Decimal:
+        """Currently locked amount for a currency (0 if unknown)."""
+        bal = self._balances.get(currency)
+        return bal.locked if bal else Decimal("0")
+
+    def restore_locked(self, currency: str, locked: Decimal) -> None:
+        """Set the locked amount back to a value captured by :meth:`get_locked` (rollback)."""
+        bal = self._balances.get(currency)
+        if bal is not None:
+            bal.locked = locked
+
     def release_collateral(self, currency: str, amount: Decimal) -> None:
         """Release previously locked collateral (e.g., on cancel)."""
         bal = self._balances.get(currency)

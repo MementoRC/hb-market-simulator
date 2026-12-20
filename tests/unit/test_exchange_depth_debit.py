@@ -25,7 +25,10 @@ D = Decimal
 
 
 def _exchange(
-    engine: MatchingEngine, bids: list[tuple[Decimal, Decimal]], asks: list[tuple[Decimal, Decimal]]
+    engine: MatchingEngine,
+    bids: list[tuple[Decimal, Decimal]],
+    asks: list[tuple[Decimal, Decimal]],
+    fee_model: ZeroFeeModel | None = None,
 ) -> tuple[SimulatedExchange, list[tuple[Decimal, Decimal]]]:
     ex = SimulatedExchange(
         config=SimulatedExchangeConfig(
@@ -34,7 +37,7 @@ def _exchange(
             initial_balances={"USDT": D("10000000"), "BTC": D("100")},
         ),
         matching_engine=engine,
-        fee_model=ZeroFeeModel(),
+        fee_model=fee_model or ZeroFeeModel(),
         trigger_engine=StandardTriggerEngine(),
     )
     ex.get_order_book(PAIR).apply_snapshot(bids=bids, asks=asks)
@@ -329,8 +332,9 @@ _HUGE_QUOTE = D("123456789012345678901234567890")  # 30 digits: any credit excee
 
 def _trapping_exchange(
     bids: list[tuple[Decimal, Decimal]],
+    engine: MatchingEngine | None = None,
 ) -> tuple[SimulatedExchange, list[tuple[str, object]]]:
-    ex, _ = _exchange(OrderBookDepthEngine(), bids, [(D("110"), D("5"))])
+    ex, _ = _exchange(engine or OrderBookDepthEngine(), bids, [(D("110"), D("5"))])
     ex._balance_manager.set_initial_balances({"USDT": _HUGE_QUOTE, "BTC": D("100")})
     events: list[tuple[str, object]] = []
     for tag in (
@@ -397,6 +401,125 @@ def test_failed_conditional_child_fill_keeps_parent_open() -> None:
     (parent,) = ex.in_flight_orders.values()
     assert parent.status == OrderStatus.OPEN
     assert events == []
+
+
+class _CountingFee(ZeroFeeModel):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def calculate_fee(self, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        return super().calculate_fee(*args, **kwargs)  # type: ignore[arg-type]
+
+
+class _CountingEngine(OrderBookDepthEngine):
+    def __init__(self) -> None:
+        self.match_calls = 0
+
+    def check_and_match(self, order, order_book):  # type: ignore[no-untyped-def]
+        self.match_calls += 1
+        return super().check_and_match(order, order_book)
+
+
+def test_market_order_calls_matcher_and_fee_model_exactly_once() -> None:
+    engine, fee = _CountingEngine(), _CountingFee()
+    ex, fills = _exchange(engine, [(D("99"), D("5"))], [(D("101"), D("5"))], fee_model=fee)
+    _buy(ex, "1")
+    assert fills == [(D("101"), D("1"))]
+    assert (engine.match_calls, fee.calls) == (1, 1)
+
+
+def test_conditional_child_calls_matcher_and_fee_model_exactly_once() -> None:
+    engine, fee = _CountingEngine(), _CountingFee()
+    ex, fills = _exchange(engine, [(D("99"), D("5"))], [(D("110"), D("5"))], fee_model=fee)
+    ex.sell(PAIR, D("2"), OrderType.STOP_LOSS, D("0"), trigger_price=D("99"))
+    engine.match_calls = 0  # placing the parent does not match
+    ex.process_tick(1.0)
+    assert fills == [(D("99"), D("2"))]
+    assert (engine.match_calls, fee.calls) == (1, 1)
+
+
+class _RegistrationAwareEngine(MatchingEngine):
+    """Matches only orders already registered via on_order_placed."""
+
+    def __init__(self) -> None:
+        self._registered: set[int] = set()
+        self.attempts = 0
+
+    def on_order_placed(self, order: InFlightOrder) -> None:
+        self._registered.add(id(order))
+
+    def check_and_match(self, order: InFlightOrder, order_book: SimulatedOrderBook):  # type: ignore[no-untyped-def]
+        if id(order) not in self._registered:
+            return None
+        self.attempts += 1
+        return MatchResult(fill_price=D("101"), fill_amount=order.remaining_amount)
+
+
+def test_registered_order_whose_fill_fails_is_rolled_back() -> None:
+    engine = _RegistrationAwareEngine()
+    ex, events = _trapping_exchange([(D("101"), D("5"))], engine)
+    before = _state(ex)
+    with localcontext() as ctx:
+        ctx.traps[Inexact] = True
+        with pytest.raises(Inexact):
+            _sell(ex, "1")
+    assert engine.attempts == 1  # the matcher did see the registered order, once
+    assert ex._order_tracker.all_orders == {}
+    assert _state(ex) == before
+    assert events == []
+
+
+def test_one_unit_buy_with_trapped_inexact_rolls_back_cleanly() -> None:
+    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("100"), D("5"))])
+    ex._balance_manager.set_initial_balances({"USDT": D("1E-40"), "BTC": D("100")})
+    created: list[object] = []
+    ex.add_listener(MarketEvent.BuyOrderCreated, created.append)
+    ex.add_listener(MarketEvent.OrderFilled, created.append)
+    before = (dict(ex.get_all_balances()), ex.get_available_balance("USDT"), _asks(ex))
+    with localcontext() as ctx:
+        ctx.traps[Inexact] = True
+        with pytest.raises(Inexact):
+            _buy(ex, "1")
+    assert ex._order_tracker.all_orders == {}
+    assert (dict(ex.get_all_balances()), ex.get_available_balance("USDT"), _asks(ex)) == before
+    assert created == []
+
+
+def test_conditional_buy_child_failure_leaves_parent_open() -> None:
+    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("100"), D("5"))])
+    ex._balance_manager.set_initial_balances(
+        {"USDT": D("1000.0000000000000000000000000001"), "BTC": D("100")}
+    )
+    seen: list[object] = []
+    for tag in (
+        SimulatorEvent.OrderTriggered,
+        MarketEvent.BuyOrderCreated,
+        MarketEvent.OrderFilled,
+    ):
+        ex.add_listener(tag, seen.append)
+    ex.buy(PAIR, D("1"), OrderType.STOP_LOSS, D("0"), trigger_price=D("100"))
+    (parent,) = ex.in_flight_orders.values()
+    locked_before = ex._balance_manager.get_locked("USDT")
+    seen.clear()
+    with localcontext() as ctx:
+        ctx.traps[Inexact] = True
+        with pytest.raises(Inexact):
+            ex.process_tick(1.0)
+    assert parent.status == OrderStatus.OPEN
+    assert list(ex.in_flight_orders.values()) == [parent]
+    assert ex._balance_manager.get_locked("USDT") == locked_before
+    assert seen == []
+
+
+def test_partial_fill_does_not_compute_completed_quote_amount() -> None:
+    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("101"), D("1"))])
+    order_id = ex.buy(PAIR, D("5"), OrderType.MARKET, D("0"))
+    order = ex.in_flight_orders[order_id]
+    assert order.status == OrderStatus.PARTIALLY_FILLED
+    plan = ex._prepare_fill(order, D("101"), D("1"), None, False, None, None)
+    # Fills 1 more of the remaining 4: still partial, so no completed amount is computed.
+    assert plan is not None and plan.completed_quote_amount is None
 
 
 def test_match_result_consumed_levels_defaults_to_none() -> None:

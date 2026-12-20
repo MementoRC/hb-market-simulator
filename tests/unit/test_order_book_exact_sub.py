@@ -72,11 +72,36 @@ def test_plan_skips_further_debits_to_a_consumed_level() -> None:
     assert book.get_depth(TradeType.SELL) == sequential.get_depth(TradeType.SELL)
 
 
-@pytest.mark.parametrize("qty", ["0", "-1"])
-def test_plan_rejects_non_positive_quantity(qty: str) -> None:
+def test_plan_rejects_negative_quantity() -> None:
     book = _book()
     with pytest.raises(ValueError):
-        book.plan_debits(((Decimal("101"), Decimal(qty)),), TradeType.BUY)
+        book.plan_debits(((Decimal("101"), Decimal("-1")),), TradeType.BUY)
+
+
+def test_zero_quantity_is_a_noop_that_still_records_trade_price() -> None:
+    book = _book()
+    depth = book.get_depth(TradeType.SELL)
+    assert book.plan_debits(((Decimal("101"), Decimal("0")),), TradeType.BUY) == {}
+    book.apply_trade(Decimal("101"), Decimal("0"), TradeType.BUY)
+    assert book.get_depth(TradeType.SELL) == depth
+    assert book.last_trade_price == Decimal("101")
+
+
+def test_replay_zero_quantity_non_authoritative_trade_records_price() -> None:
+    from market_simulator.replay.data_types import ReplayEvent, ReplayEventType
+    from market_simulator.replay.replay_source import apply_replay_event
+
+    book = _book()
+    depth = book.get_depth(TradeType.SELL)
+    event = ReplayEvent(
+        1.0,
+        ReplayEventType.TRADE,
+        "BTC-USDT",
+        {"price": "101", "amount": "0", "is_buyer_maker": False},
+    )
+    apply_replay_event(event, {"BTC-USDT": book})
+    assert book.last_trade_price == Decimal("101")
+    assert book.get_depth(TradeType.SELL) == depth
 
 
 @pytest.mark.parametrize("bad", ["NaN", "sNaN", "Infinity"])

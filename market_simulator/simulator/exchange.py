@@ -84,7 +84,7 @@ class _FillPlan:
     order_plan: tuple[Decimal, Decimal, Decimal, OrderStatus]
     order_book: SimulatedOrderBook | None
     book_plan: dict[Decimal, Decimal] | None
-    completed_quote_amount: Decimal
+    completed_quote_amount: Decimal | None
 
 
 # ---------------------------------------------------------------------------
@@ -545,8 +545,13 @@ class SimulatedExchange:
         position_action: PositionAction = PositionAction.NIL,
         trigger_price: Decimal | None = None,
         trail_amount: Decimal | None = None,
+        lead_events: list[tuple[Any, Any]] | None = None,
     ) -> str:
-        """Internal order placement with validation, collateral locking, and events."""
+        """Internal order placement with validation, collateral locking, and events.
+
+        ``lead_events`` are emitted just before this order's own first event, once the
+        placement can no longer be rolled back (used by conditional triggering).
+        """
         # Quantize
         rule = self._trading_rules.get(trading_pair)
         if rule:
@@ -555,12 +560,6 @@ class SimulatedExchange:
                 price = rule.quantize_order_price(price)
             if trigger_price is not None:
                 trigger_price = rule.quantize_order_price(trigger_price)
-
-        # A market order matches immediately: validate the whole fill (book debits,
-        # fee, balances) before creating the order, locking collateral or emitting
-        # anything, so a failure leaves no half-placed order behind.
-        if order_type == OrderType.MARKET:
-            self._validate_market_fill(trading_pair, trade_type, amount)
 
         # Create tracked order
         order = self._order_tracker.create_order(
@@ -591,24 +590,55 @@ class SimulatedExchange:
             lock_currency = trading_pair.split("-")[0]
             lock_amount = amount
 
-        if not self._balance_manager.lock_collateral(lock_currency, lock_amount):
-            self._order_tracker.fail_order(order.client_order_id, timestamp=self._current_timestamp)
-            self._event_bus.trigger_event(
-                MarketEvent.OrderFailure,
-                OrderFailureEvent(
-                    timestamp=self._current_timestamp,
-                    order_id=order.client_order_id,
-                    order_type=order_type,
-                ),
-            )
-            return order.client_order_id
+        locked_before = self._balance_manager.get_locked(lock_currency)
+        plan: _FillPlan | None = None
+        try:
+            if not self._balance_manager.lock_collateral(lock_currency, lock_amount):
+                self._order_tracker.fail_order(
+                    order.client_order_id, timestamp=self._current_timestamp
+                )
+                self._emit_deferred(lead_events)
+                self._event_bus.trigger_event(
+                    MarketEvent.OrderFailure,
+                    OrderFailureEvent(
+                        timestamp=self._current_timestamp,
+                        order_id=order.client_order_id,
+                        order_type=order_type,
+                    ),
+                )
+                return order.client_order_id
 
-        # Transition to OPEN and register with the engine before the order becomes
-        # observable to event listeners (so no trade can slip past registration).
-        self._order_tracker.open_order(order.client_order_id, timestamp=self._current_timestamp)
-        if not order.is_conditional:
-            self._matching_engine.on_order_placed(order)
+            # Transition to OPEN and register with the engine before the order becomes
+            # observable to event listeners (so no trade can slip past registration).
+            self._order_tracker.open_order(order.client_order_id, timestamp=self._current_timestamp)
+            if not order.is_conditional:
+                self._matching_engine.on_order_placed(order)
 
+            # A market order matches immediately. The matcher and fee model are called
+            # once; the whole fill is planned before any event is emitted, so a failure
+            # can be rolled back with nothing externally visible having happened.
+            if order_type == OrderType.MARKET:
+                order_book = self._order_books.get(trading_pair)
+                if order_book:
+                    result = self._matching_engine.check_and_match(order, order_book)
+                    if result:
+                        plan = self._prepare_fill(
+                            order,
+                            result.fill_price,
+                            result.fill_amount,
+                            None,
+                            True,
+                            None,
+                            getattr(result, "consumed_levels", None),
+                        )
+        except Exception:
+            # Roll back: unregister the order and restore the collateral lock.
+            order.status = OrderStatus.CANCELLED
+            self._order_tracker.discard_order(order.client_order_id)
+            self._balance_manager.restore_locked(lock_currency, locked_before)
+            raise
+
+        self._emit_deferred(lead_events)
         event_tag = (
             MarketEvent.BuyOrderCreated
             if trade_type == TradeType.BUY
@@ -627,51 +657,15 @@ class SimulatedExchange:
             ),
         )
 
-        # For market orders, attempt immediate matching
-        if order_type == OrderType.MARKET:
-            order_book = self._order_books.get(trading_pair)
-            if order_book:
-                result = self._matching_engine.check_and_match(order, order_book)
-                if result:
-                    self._process_fill(
-                        order,
-                        result.fill_price,
-                        result.fill_amount,
-                        consumed_levels=getattr(result, "consumed_levels", None),
-                    )
+        if plan is not None:
+            self._commit_fill(order, plan)
 
         return order.client_order_id
 
-    def _validate_market_fill(
-        self, trading_pair: str, trade_type: TradeType, amount: Decimal
-    ) -> None:
-        """Dry-run the immediate fill of a would-be market order; raises if it cannot commit.
-
-        Uses an untracked probe order, so no exchange state is touched.
-        """
-        order_book = self._order_books.get(trading_pair)
-        if not order_book:
-            return
-        probe = InFlightOrder(
-            client_order_id="__probe__",
-            trading_pair=trading_pair,
-            order_type=OrderType.MARKET,
-            trade_type=trade_type,
-            amount=amount,
-            price=Decimal("0"),
-            status=OrderStatus.OPEN,
-        )
-        result = self._matching_engine.check_and_match(probe, order_book)
-        if result:
-            self._prepare_fill(
-                probe,
-                result.fill_price,
-                result.fill_amount,
-                None,
-                True,
-                None,
-                getattr(result, "consumed_levels", None),
-            )
+    def _emit_deferred(self, events: list[tuple[Any, Any]] | None) -> None:
+        """Emit events a caller buffered until the placement could no longer be rolled back."""
+        for tag, payload in events or ():
+            self._event_bus.trigger_event(tag, payload)
 
     def _build_order_book_snapshot(
         self, order_book: SimulatedOrderBook
@@ -702,17 +696,7 @@ class SimulatedExchange:
         original_order_id = order.client_order_id
         trading_pair = order.trading_pair
 
-        # Validate the market child's immediate fill first: if it cannot commit, the
-        # parent must stay open (not cancelled, collateral still locked, no event).
-        self._validate_market_fill(trading_pair, order.trade_type, order.amount)
-
-        # Step 1: Cancel the conditional order and release its locked collateral.
-        # Re-use the public cancel() path which handles collateral release and
-        # emits OrderCancelled.  However, we do NOT want an OrderCancelled event
-        # here — instead we emit OrderTriggered.  So we cancel at the tracker
-        # level directly and release collateral manually.
-        cancelled = self._order_tracker.cancel_order(original_order_id, timestamp=timestamp)
-        if cancelled is None:
+        if not order.is_open:
             # Already gone (race condition or double evaluation) — skip.
             logger.warning(
                 "Attempted to fire conditional order %s but it was no longer open",
@@ -720,7 +704,7 @@ class SimulatedExchange:
             )
             return
 
-        # Release locked collateral for the cancelled conditional order.
+        # Collateral locked for the conditional order (pure computation, before any mutation).
         if order.trade_type == TradeType.BUY:
             locked_currency = order.quote_asset
             collateral_price = (
@@ -733,40 +717,49 @@ class SimulatedExchange:
             locked_currency = order.base_asset
             locked_amount = order.remaining_amount
 
-        self._balance_manager.apply_cancel(locked_currency, locked_amount)
+        # Snapshot the parent so the whole trigger can be rolled back.
+        prev_status = order.status
+        prev_update_ts = order.last_update_timestamp
+        locked_before = self._balance_manager.get_locked(locked_currency)
+
+        # Step 1: Cancel the conditional order and release its locked collateral.
+        # We do NOT emit OrderCancelled here — instead OrderTriggered is emitted, and
+        # only once the child's placement can no longer be rolled back.
+        try:
+            self._order_tracker.cancel_order(original_order_id, timestamp=timestamp)
+            self._balance_manager.apply_cancel(locked_currency, locked_amount)
+
+            triggered = (
+                SimulatorEvent.OrderTriggered,
+                OrderTriggeredEvent(
+                    timestamp=timestamp,
+                    original_order_id=original_order_id,
+                    trading_pair=trading_pair,
+                    order_type=order.order_type,
+                    trade_type=order.trade_type,
+                    trigger_price=order.trigger_price,
+                ),
+            )
+
+            # Steps 2+3: Place a new MARKET order for the same pair/amount/direction;
+            # OrderTriggered is emitted just before the child's own first event.
+            self._place_order(
+                trading_pair,
+                order.trade_type,
+                OrderType.MARKET,
+                order.amount,
+                Decimal("0"),  # price unused for MARKET
+                lead_events=[triggered],
+            )
+        except Exception:
+            order.status = prev_status
+            order.last_update_timestamp = prev_update_ts
+            self._balance_manager.restore_locked(locked_currency, locked_before)
+            raise
 
         # Clean up trailing reference if the trigger engine supports it.
         if isinstance(self._trigger_engine, StandardTriggerEngine):
             self._trigger_engine.clear_trailing_reference(original_order_id)
-
-        # Step 2: Emit OrderTriggered event.
-        self._event_bus.trigger_event(
-            SimulatorEvent.OrderTriggered,
-            OrderTriggeredEvent(
-                timestamp=timestamp,
-                original_order_id=original_order_id,
-                trading_pair=trading_pair,
-                order_type=order.order_type,
-                trade_type=order.trade_type,
-                trigger_price=order.trigger_price,
-            ),
-        )
-
-        # Step 3: Place a new MARKET order for the same pair/amount/direction.
-        if order.trade_type == TradeType.BUY:
-            self.buy(
-                trading_pair=trading_pair,
-                amount=order.amount,
-                order_type=OrderType.MARKET,
-                price=Decimal("0"),  # price unused for MARKET; collateral locked at ask
-            )
-        else:
-            self.sell(
-                trading_pair=trading_pair,
-                amount=order.amount,
-                order_type=OrderType.MARKET,
-                price=Decimal("0"),
-            )
 
         logger.debug(
             "Fired conditional order %s (%s %s %s) → new MARKET order placed",
@@ -809,6 +802,10 @@ class SimulatedExchange:
         )
         if plan is None:
             return
+        self._commit_fill(order, plan)
+
+    def _commit_fill(self, order: InFlightOrder, plan: _FillPlan) -> None:
+        """Assign a prepared fill and emit its events (cannot raise before the last assignment)."""
         fill_price = plan.fill_price
         fill_amount = plan.fill_amount
         fee = plan.fee
@@ -847,7 +844,7 @@ class SimulatedExchange:
         )
 
         # If fully filled, emit OrderCompleted
-        if order.status == OrderStatus.FILLED:
+        if order.status == OrderStatus.FILLED and plan.completed_quote_amount is not None:
             event_tag = (
                 MarketEvent.BuyOrderCompleted
                 if order.trade_type == TradeType.BUY
@@ -930,8 +927,11 @@ class SimulatedExchange:
             is_buy=order.trade_type == TradeType.BUY,
         )
         order_plan = order.plan_fill(fill_price, fill_amount, fee_amount)
-        # OrderCompleted payload value, computed now so no arithmetic runs after commit.
-        completed_quote_amount = order_plan[0] * order_plan[1]
+        # OrderCompleted payload value, computed now (only if this fill completes the
+        # order) so no arithmetic runs after commit.
+        completed_quote_amount = (
+            order_plan[0] * order_plan[1] if order_plan[3] == OrderStatus.FILLED else None
+        )
         return _FillPlan(
             fill_price=fill_price,
             fill_amount=fill_amount,
