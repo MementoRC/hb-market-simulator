@@ -158,3 +158,5 @@ class MatchResult:
     fill_amount: Decimal
     is_partial: bool = False
     fee: TradeFee = field(default_factory=TradeFee)
+    # Per-level (price, qty) consumed by a depth walk; None = engine gave no breakdown.
+    consumed_levels: tuple[tuple[Decimal, Decimal], ...] | None = None

@@ -439,7 +439,12 @@ class SimulatedExchange:
             if result is None:
                 continue
 
-            self._process_fill(order, result.fill_price, result.fill_amount)
+            self._process_fill(
+                order,
+                result.fill_price,
+                result.fill_amount,
+                consumed_levels=result.consumed_levels,
+            )
 
     def process_trade(
         self,
@@ -574,7 +579,12 @@ class SimulatedExchange:
             if order_book:
                 result = self._matching_engine.check_and_match(order, order_book)
                 if result:
-                    self._process_fill(order, result.fill_price, result.fill_amount)
+                    self._process_fill(
+                        order,
+                        result.fill_price,
+                        result.fill_amount,
+                        consumed_levels=result.consumed_levels,
+                    )
 
         return order.client_order_id
 
@@ -685,8 +695,13 @@ class SimulatedExchange:
         timestamp: float | None = None,
         apply_to_book: bool = True,
         is_maker: bool | None = None,
+        consumed_levels: tuple[tuple[Decimal, Decimal], ...] | None = None,
     ) -> None:
         """Process a fill: update balance, order state, emit events.
+
+        ``consumed_levels`` (per-level price/qty from a depth walk) debits each
+        level of the book separately; None falls back to a single debit at
+        ``fill_price``.
 
         ``timestamp`` overrides the exchange clock for stamping (tape fills);
         ``apply_to_book=False`` skips consuming book liquidity (the tape trade
@@ -775,4 +790,10 @@ class SimulatedExchange:
         # Apply trade to order book (consume liquidity)
         order_book = self._order_books.get(order.trading_pair)
         if order_book and apply_to_book:
-            order_book.apply_trade(fill_price, fill_amount, order.trade_type)
+            if consumed_levels:
+                for level_price, level_qty in consumed_levels:
+                    order_book.apply_trade(level_price, level_qty, order.trade_type)
+                # Last trade price stays the reported (VWAP) fill price; zero qty debits nothing.
+                order_book.apply_trade(fill_price, Decimal("0"), order.trade_type)
+            else:
+                order_book.apply_trade(fill_price, fill_amount, order.trade_type)

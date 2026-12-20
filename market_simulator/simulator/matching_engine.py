@@ -296,12 +296,14 @@ class OrderBookDepthEngine(MatchingEngine):
 
         filled_amount = Decimal("0")
         total_cost = Decimal("0")
+        consumed: list[tuple[Decimal, Decimal]] = []
 
         for price, qty in levels:
             fill = min(remaining, qty)
             total_cost += fill * price
             filled_amount += fill
             remaining -= fill
+            consumed.append((price, fill))
             if remaining <= 0:
                 break
 
@@ -313,6 +315,7 @@ class OrderBookDepthEngine(MatchingEngine):
             fill_price=vwap,
             fill_amount=filled_amount,
             is_partial=remaining > 0,
+            consumed_levels=tuple(consumed),
         )
 
     def _match_limit_with_depth(
@@ -335,6 +338,7 @@ class OrderBookDepthEngine(MatchingEngine):
         remaining = order.remaining_amount
         filled_amount = Decimal("0")
         total_cost = Decimal("0")
+        consumed: list[tuple[Decimal, Decimal]] = []
 
         for price, qty in levels:
             if not price_ok(price):
@@ -343,6 +347,7 @@ class OrderBookDepthEngine(MatchingEngine):
             total_cost += fill * price
             filled_amount += fill
             remaining -= fill
+            consumed.append((price, fill))
             if remaining <= 0:
                 break
 
@@ -354,6 +359,7 @@ class OrderBookDepthEngine(MatchingEngine):
             fill_price=vwap,
             fill_amount=filled_amount,
             is_partial=remaining > 0,
+            consumed_levels=tuple(consumed),
         )
 
     def _match_maker_passive(
