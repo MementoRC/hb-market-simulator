@@ -7,13 +7,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from decimal import Decimal, Inexact, localcontext
+from decimal import Decimal
 from typing import override
 
+from market_simulator.core.exact import exact_add, exact_mul, exact_sub
 from market_simulator.core.types import InFlightOrder, MatchResult, OrderType, TradeType
 from market_simulator.simulator.order_book import SimulatedOrderBook
-
-_WALK_PRECISION = 120
 
 
 def _walk_levels(
@@ -23,26 +22,24 @@ def _walk_levels(
 ) -> tuple[Decimal, Decimal, list[tuple[Decimal, Decimal]], Decimal]:
     """Walk depth levels, summing quantity and cost exactly.
 
-    Inexact is trapped at ``_WALK_PRECISION`` digits, so a sum that cannot be
-    represented raises instead of silently rounding away part of a consumed level.
+    Products and sums use operand-sized exact contexts (see ``core.exact``), so a
+    consumed level is never rounded away and float-derived depth never aborts the
+    walk. Callers round the final VWAP in their own context.
     Returns ``(filled_amount, total_cost, consumed, remaining)``.
     """
     filled_amount = Decimal("0")
     total_cost = Decimal("0")
     consumed: list[tuple[Decimal, Decimal]] = []
-    with localcontext() as ctx:
-        ctx.prec = _WALK_PRECISION
-        ctx.traps[Inexact] = True
-        for price, qty in levels:
-            if price_ok is not None and not price_ok(price):
-                break
-            fill = min(remaining, qty)
-            total_cost += fill * price
-            filled_amount += fill
-            remaining -= fill
-            consumed.append((price, fill))
-            if remaining <= 0:
-                break
+    for price, qty in levels:
+        if price_ok is not None and not price_ok(price):
+            break
+        fill = min(remaining, qty)
+        total_cost = exact_add(total_cost, exact_mul(fill, price))
+        filled_amount = exact_add(filled_amount, fill)
+        remaining = exact_sub(remaining, fill)
+        consumed.append((price, fill))
+        if remaining <= 0:
+            break
     return filled_amount, total_cost, consumed, remaining
 
 

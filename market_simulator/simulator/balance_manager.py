@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
+from market_simulator.core.exact import exact_add, exact_mul, exact_sub
+
 
 @dataclass
 class TokenBalance:
@@ -19,7 +21,7 @@ class TokenBalance:
 
     @property
     def available(self) -> Decimal:
-        return self.total - self.locked
+        return exact_sub(self.total, self.locked)
 
 
 class BalanceManager:
@@ -67,7 +69,7 @@ class BalanceManager:
         bal = self._balances.get(currency)
         if bal is None or bal.available < amount:
             return False
-        bal.locked += amount
+        bal.locked = exact_add(bal.locked, amount)
         return True
 
     def release_collateral(self, currency: str, amount: Decimal) -> None:
@@ -75,7 +77,7 @@ class BalanceManager:
         bal = self._balances.get(currency)
         if bal is None:
             return
-        bal.locked = max(Decimal("0"), bal.locked - amount)
+        bal.locked = max(Decimal("0"), exact_sub(bal.locked, amount))
 
     def apply_fill(
         self,
@@ -113,44 +115,49 @@ class BalanceManager:
         fee_amount: Decimal,
         fee_currency: str,
         is_buy: bool,
-    ) -> dict[str, tuple[Decimal, Decimal]]:
-        """Compute the post-fill ``(total, locked)`` per currency without mutating state.
+    ) -> dict[str, tuple[TokenBalance, Decimal, Decimal]]:
+        """Compute the post-fill ``(balance, total, locked)`` per currency without mutating.
 
-        All arithmetic (which may raise under a trapping decimal context) happens
-        here; :meth:`commit_fill` only assigns the results and cannot raise.
+        All arithmetic is exact (operand-sized) and any missing ``TokenBalance`` is
+        constructed here (unregistered), so :meth:`commit_fill` only assigns.
         """
-        work: dict[str, tuple[Decimal, Decimal]] = {}
+        work: dict[str, tuple[TokenBalance, Decimal, Decimal]] = {}
 
-        def get(currency: str) -> tuple[Decimal, Decimal]:
+        def get(currency: str) -> tuple[TokenBalance, Decimal, Decimal]:
             if currency in work:
                 return work[currency]
             bal = self._balances.get(currency)
-            return (bal.total, bal.locked) if bal else (Decimal("0"), Decimal("0"))
+            if bal is None:
+                bal = TokenBalance()
+            return bal, bal.total, bal.locked
 
-        quote_value = price * amount
+        quote_value = exact_mul(price, amount)
         if is_buy:
-            total, locked = get(quote_currency)
-            work[quote_currency] = (total - quote_value, locked - quote_value)
-            total, locked = get(base_currency)
-            work[base_currency] = (total + amount, locked)
+            bal, total, locked = get(quote_currency)
+            work[quote_currency] = (
+                bal,
+                exact_sub(total, quote_value),
+                exact_sub(locked, quote_value),
+            )
+            bal, total, locked = get(base_currency)
+            work[base_currency] = (bal, exact_add(total, amount), locked)
         else:
-            total, locked = get(base_currency)
-            work[base_currency] = (total - amount, locked - amount)
-            total, locked = get(quote_currency)
-            work[quote_currency] = (total + quote_value, locked)
+            bal, total, locked = get(base_currency)
+            work[base_currency] = (bal, exact_sub(total, amount), exact_sub(locked, amount))
+            bal, total, locked = get(quote_currency)
+            work[quote_currency] = (bal, exact_add(total, quote_value), locked)
 
         if fee_amount > 0:
-            total, locked = get(fee_currency)
-            work[fee_currency] = (total - fee_amount, locked)
+            bal, total, locked = get(fee_currency)
+            work[fee_currency] = (bal, exact_sub(total, fee_amount), locked)
         return work
 
-    def commit_fill(self, plan: dict[str, tuple[Decimal, Decimal]]) -> None:
+    def commit_fill(self, plan: dict[str, tuple[TokenBalance, Decimal, Decimal]]) -> None:
         """Assign a plan from :meth:`plan_fill` (pure assignment, cannot raise)."""
-        for currency, (total, locked) in plan.items():
-            self._ensure_balance(currency)
-            bal = self._balances[currency]
+        for currency, (bal, total, locked) in plan.items():
             bal.total = total
             bal.locked = locked
+            self._balances[currency] = bal
 
     def apply_cancel(self, currency: str, locked_amount: Decimal) -> None:
         """Release collateral on order cancellation."""

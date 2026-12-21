@@ -362,18 +362,33 @@ def _state(ex: SimulatedExchange) -> tuple[object, ...]:
     )
 
 
-def test_trapped_inexact_on_commit_values_leaves_everything_unchanged() -> None:
-    # A resting limit sell fills on the tick; the quote credit is inexact under the trap.
+def test_late_planning_failure_leaves_everything_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The balance plan is computed before the order plan; the order plan then fails.
+    import market_simulator.core.types as types_module
+
     ex, events = _trapping_exchange([(D("101"), D("5"))])
     ex.sell(PAIR, D("1"), OrderType.LIMIT, D("100"))
     events.clear()
     before = _state(ex)
-    with localcontext() as ctx:
-        ctx.traps[Inexact] = True
-        with pytest.raises(Inexact):
-            ex.process_tick(1.0)
+
+    def boom(a: Decimal, b: Decimal) -> Decimal:
+        raise ArithmeticError("order plan boom")
+
+    monkeypatch.setattr(types_module, "exact_add", boom)
+    with pytest.raises(ArithmeticError, match="order plan boom"):
+        ex.process_tick(1.0)
     assert _state(ex) == before
     assert events == []
+
+
+def test_balances_stay_exact_beyond_default_precision() -> None:
+    ex, events = _trapping_exchange([(D("101"), D("5"))])
+    ex.sell(PAIR, D("1"), OrderType.LIMIT, D("100"))
+    ex.process_tick(1.0)
+    # 30-digit quote balance + 101: exact, not rounded to 28 digits.
+    assert ex.get_balance("USDT") == D("123456789012345678901234567991")
 
 
 class _CountingFee(ZeroFeeModel):
@@ -441,7 +456,7 @@ def _full_state(ex: SimulatedExchange) -> tuple[object, ...]:
 
 
 def _resting_buy_exchange(
-    engine: MatchingEngine, fee_model: ZeroFeeModel | None = None
+    engine: MatchingEngine, fee_model: ZeroFeeModel | None = None, amount: str = "1"
 ) -> tuple[SimulatedExchange, list[object]]:
     """Exchange with one resting limit buy that fills on the next tick; records all events."""
     ex, _ = _exchange(
@@ -453,8 +468,94 @@ def _resting_buy_exchange(
         MarketEvent.BuyOrderCompleted,
     ):
         ex.add_listener(tag, events.append)
-    ex.buy(PAIR, D("1"), OrderType.LIMIT, D("110"))
+    ex.buy(PAIR, D(amount), OrderType.LIMIT, D("110"))
     return ex, events
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        # 2-unit fill with a 1-unit breakdown: does not cover the applied quantity.
+        MatchResult(D("101"), D("2"), consumed_levels=((D("101"), D("1")),)),
+        # Breakdown of only zero-qty levels covers nothing.
+        MatchResult(D("101"), D("2"), consumed_levels=((D("101"), D("0")),)),
+    ],
+    ids=["short-breakdown", "zero-qty-breakdown"],
+)
+def test_breakdown_must_cover_the_applied_fill(result: MatchResult) -> None:
+    ex, events = _resting_buy_exchange(_StubEngine(None), amount="2")
+    ex._matching_engine = _StubEngine(result)
+    before = _full_state(ex)
+    with pytest.raises(ValueError, match="breakdown covers"):
+        ex.process_tick(1.0)
+    assert _full_state(ex) == before
+    assert events == []
+
+
+def test_trimming_that_yields_a_zero_price_is_rejected() -> None:
+    # Order wants 1; the breakdown's first (zero-priced) level alone covers it, so the
+    # trimmed VWAP would be 0.
+    result = MatchResult(D("50"), D("2"), consumed_levels=((D("0"), D("1")), (D("101"), D("1"))))
+    ex, events = _resting_buy_exchange(_StubEngine(None), amount="1")
+    ex._matching_engine = _StubEngine(result)
+    before = _full_state(ex)
+    with pytest.raises(ValueError, match="trimmed fill price"):
+        ex.process_tick(1.0)
+    assert _full_state(ex) == before
+    assert events == []
+
+
+def test_empty_breakdown_keeps_single_level_behaviour() -> None:
+    ex, events = _resting_buy_exchange(_StubEngine(None), amount="1")
+    ex._matching_engine = _StubEngine(MatchResult(D("101"), D("1"), consumed_levels=()))
+    ex.process_tick(1.0)
+    assert len(events) == 2  # OrderFilled + BuyOrderCompleted
+    assert _asks(ex) == {D("101"): D("1"), D("103"): D("1")}  # empty breakdown debits nothing
+
+
+def test_token_balance_construction_failure_leaves_state_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import market_simulator.simulator.balance_manager as bm_module
+
+    ex, events = _resting_buy_exchange(OrderBookDepthEngine())
+    # No BTC entry: the fill must allocate one.
+    ex._balance_manager.set_initial_balances({"USDT": D("10000000")})
+    ex._balance_manager.lock_collateral("USDT", D("110"))
+    before = _full_state(ex)
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("token boom")
+
+    monkeypatch.setattr(bm_module, "TokenBalance", boom)
+    with pytest.raises(RuntimeError, match="token boom"):
+        ex.process_tick(1.0)
+    assert _full_state(ex) == before
+    assert events == []
+
+
+def test_order_one_ulp_short_of_complete_stays_partially_filled() -> None:
+    # 1e12 order filled with 1e12 - 1e-18: needs 30 digits; must not round to complete.
+    engine = _StubEngine(MatchResult(D("0.00001"), D("999999999999.999999999999999999")))
+    ex, _ = _exchange(engine, [(D("99"), D("5"))], [(D("101"), D("5"))])
+    completed: list[object] = []
+    ex.add_listener(MarketEvent.BuyOrderCompleted, completed.append)
+    order_id = ex.buy(PAIR, D("1E+12"), OrderType.MARKET, D("0"))
+    order = ex.in_flight_orders[order_id]
+    assert order.status == OrderStatus.PARTIALLY_FILLED
+    assert order.filled_amount == D("999999999999.999999999999999999")
+    assert order.remaining_amount == D("1E-18")
+    assert completed == []
+
+
+def test_normal_full_fill_still_completes_with_exact_quote_amount() -> None:
+    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("101"), D("5"))])
+    completed: list[object] = []
+    ex.add_listener(MarketEvent.BuyOrderCompleted, completed.append)
+    _buy(ex, "2")
+    (event,) = completed
+    assert event.quote_amount == D("202")  # type: ignore[attr-defined]
+    assert event.base_amount == D("2")  # type: ignore[attr-defined]
 
 
 def test_fee_currency_lookup_failure_leaves_state_unchanged() -> None:

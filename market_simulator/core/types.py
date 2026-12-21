@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum, auto
 
+from market_simulator.core.exact import exact_add, exact_mul, exact_sub
 from market_simulator.hb_compat.common import OrderType, PositionAction, PriceType, TradeType
 
 __all__ = [
@@ -107,6 +108,8 @@ class InFlightOrder:
     trigger_price: Decimal | None = None
     trail_amount: Decimal | None = None
     watermark: Decimal | None = None
+    # Exact cumulative quote value of all fills (filled_price is its rounded average).
+    filled_quote: Decimal = Decimal("0")
 
     @property
     def is_conditional(self) -> bool:
@@ -126,7 +129,7 @@ class InFlightOrder:
 
     @property
     def remaining_amount(self) -> Decimal:
-        return self.amount - self.filled_amount
+        return exact_sub(self.amount, self.filled_amount)
 
     @property
     def base_asset(self) -> str:
@@ -142,23 +145,38 @@ class InFlightOrder:
 
     def plan_fill(
         self, fill_price: Decimal, fill_amount: Decimal, fee: Decimal
-    ) -> tuple[Decimal, Decimal, Decimal, OrderStatus]:
-        """Compute ``(filled_amount, filled_price, fee_paid, status)`` after a fill, purely."""
-        prev_value = self.filled_price * self.filled_amount
-        new_value = fill_price * fill_amount
-        filled_amount = self.filled_amount + fill_amount
+    ) -> tuple[Decimal, Decimal, Decimal, OrderStatus, Decimal]:
+        """Compute ``(filled_amount, filled_price, fee_paid, status, filled_quote)`` purely.
+
+        Quantities (executed base amount, cumulative quote, fees) and completion are exact;
+        only the reported average price (VWAP) is rounded, in the caller's context.
+        """
+        prev_quote = self.filled_quote
+        if self.filled_amount > 0 and prev_quote == 0:
+            # Order restored without a cumulative quote: derive it from the VWAP.
+            prev_quote = exact_mul(self.filled_price, self.filled_amount)
+        filled_quote = exact_add(prev_quote, exact_mul(fill_price, fill_amount))
+        filled_amount = exact_add(self.filled_amount, fill_amount)
         filled_price = self.filled_price
         if filled_amount > 0:
-            filled_price = (prev_value + new_value) / filled_amount
-        fee_paid = self.fee_paid + fee
+            filled_price = filled_quote / filled_amount
+        fee_paid = exact_add(self.fee_paid, fee)
         status = (
-            OrderStatus.FILLED if filled_amount >= self.amount else OrderStatus.PARTIALLY_FILLED
+            OrderStatus.FILLED
+            if exact_sub(self.amount, filled_amount) <= 0
+            else OrderStatus.PARTIALLY_FILLED
         )
-        return filled_amount, filled_price, fee_paid, status
+        return filled_amount, filled_price, fee_paid, status, filled_quote
 
-    def commit_fill(self, plan: tuple[Decimal, Decimal, Decimal, OrderStatus]) -> None:
+    def commit_fill(self, plan: tuple[Decimal, Decimal, Decimal, OrderStatus, Decimal]) -> None:
         """Assign a plan from :meth:`plan_fill` (cannot raise)."""
-        self.filled_amount, self.filled_price, self.fee_paid, self.status = plan
+        (
+            self.filled_amount,
+            self.filled_price,
+            self.fee_paid,
+            self.status,
+            self.filled_quote,
+        ) = plan
 
 
 @dataclass

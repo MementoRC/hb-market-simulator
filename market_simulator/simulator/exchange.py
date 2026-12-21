@@ -10,11 +10,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import Decimal, Inexact, localcontext
+from decimal import Decimal
 from enum import Enum
 from typing import Any
 
 from market_simulator.core.events import MarketEvent, SimulatorEvent
+from market_simulator.core.exact import exact_mul, exact_sub, exact_sum
 from market_simulator.core.types import (
     InFlightOrder,
     OrderStatus,
@@ -26,7 +27,7 @@ from market_simulator.core.types import (
     TradingRule,
 )
 from market_simulator.hb_compat.event_bus_adapter import EventBusAdapter
-from market_simulator.simulator.balance_manager import BalanceManager
+from market_simulator.simulator.balance_manager import BalanceManager, TokenBalance
 from market_simulator.simulator.fee_model import FeeModel, FlatFeeModel
 from market_simulator.simulator.matching_engine import LimitOrderEngine, MatchingEngine
 from market_simulator.simulator.order_book import SimulatedOrderBook
@@ -37,8 +38,6 @@ from market_simulator.simulator.trigger_engine import (
 )
 
 logger = logging.getLogger(__name__)
-
-_EXACT_PRECISION = 120
 
 
 def _trim_levels(
@@ -61,31 +60,32 @@ def _trim_levels(
         if price < 0 or qty < 0:
             raise ValueError(f"negative level in breakdown: {price} x {qty}")
 
+    # All sums/products are operand-sized exact (core.exact): nothing is rounded away,
+    # and only a pathological span raises (before any mutation).
     kept: list[tuple[Decimal, Decimal]] = []
-    with localcontext() as ctx:
-        # Exact arithmetic: Inexact is trapped, so an unrepresentable sum raises
-        # (before any mutation) instead of silently losing a reported level.
-        ctx.prec = _EXACT_PRECISION
-        ctx.traps[Inexact] = True
-        remaining = fill_amount
-        total = Decimal("0")
-        for _price, qty in levels:
-            total += qty
-        capped = total > fill_amount
-        for price, qty in levels:
-            take = min(qty, remaining)
-            if take > 0:
-                kept.append((price, take))
-                remaining -= take
-        if not capped:
-            # Nothing was trimmed: keep the caller's (already computed) price.
-            return tuple(kept), fill_price
-        cost = Decimal("0")
-        for price, take in kept:
-            cost += price * take
-        applied = fill_amount - remaining
-    if kept:
-        fill_price = cost / applied
+    remaining = fill_amount
+    total = exact_sum(qty for _price, qty in levels)
+    capped = total > fill_amount
+    for price, qty in levels:
+        take = min(qty, remaining)
+        if take > 0:
+            kept.append((price, take))
+            remaining = exact_sub(remaining, take)
+
+    # A non-empty breakdown must cover exactly the applied quantity.
+    if levels and remaining != 0:
+        raise ValueError(
+            f"breakdown covers {exact_sub(fill_amount, remaining)} of a {fill_amount} fill"
+        )
+
+    if not capped:
+        # Nothing was trimmed: keep the caller's (already computed) price.
+        return tuple(kept), fill_price
+    cost = exact_sum(exact_mul(price, take) for price, take in kept)
+    # VWAP is a reported value: rounded in the caller's context.
+    fill_price = cost / fill_amount
+    if not fill_price.is_finite() or fill_price <= 0:
+        raise ValueError(f"trimmed fill price must be finite and positive, got {fill_price}")
     return tuple(kept), fill_price
 
 
@@ -96,8 +96,8 @@ class _FillPlan:
     fill_price: Decimal
     fill_amount: Decimal
     now: float
-    balance_plan: dict[str, tuple[Decimal, Decimal]]
-    order_plan: tuple[Decimal, Decimal, Decimal, OrderStatus]
+    balance_plan: dict[str, tuple[TokenBalance, Decimal, Decimal]]
+    order_plan: tuple[Decimal, Decimal, Decimal, OrderStatus, Decimal]
     order_book: SimulatedOrderBook | None
     book_plan: dict[Decimal, Decimal] | None
     completed_quote_amount: Decimal | None
@@ -415,7 +415,7 @@ class SimulatedExchange:
                 if (order.order_type.is_conditional_type() and order.trigger_price is not None)
                 else order.price
             )
-            locked_amount = order.remaining_amount * collateral_price
+            locked_amount = exact_mul(order.remaining_amount, collateral_price)
         else:
             locked_currency = order.base_asset
             locked_amount = order.remaining_amount
@@ -599,7 +599,7 @@ class SimulatedExchange:
                 if (order_type.is_conditional_type() and trigger_price is not None)
                 else price
             )
-            lock_amount = amount * collateral_price
+            lock_amount = exact_mul(amount, collateral_price)
         else:
             lock_currency = trading_pair.split("-")[0]
             lock_amount = amount
@@ -706,7 +706,7 @@ class SimulatedExchange:
                 if (order.order_type.is_conditional_type() and order.trigger_price is not None)
                 else order.price
             )
-            locked_amount = order.remaining_amount * collateral_price
+            locked_amount = exact_mul(order.remaining_amount, collateral_price)
         else:
             locked_currency = order.base_asset
             locked_amount = order.remaining_amount
@@ -874,9 +874,7 @@ class SimulatedExchange:
         order_plan = order.plan_fill(fill_price, fill_amount, fee_amount)
         # OrderCompleted payload value, computed now (only if this fill completes the
         # order) so no arithmetic runs after commit.
-        completed_quote_amount = (
-            order_plan[0] * order_plan[1] if order_plan[3] == OrderStatus.FILLED else None
-        )
+        completed_quote_amount = order_plan[4] if order_plan[3] == OrderStatus.FILLED else None
 
         # Trade id and every event payload are built here too, so nothing fallible
         # remains for the commit.
