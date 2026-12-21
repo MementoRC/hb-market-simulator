@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 import pytest
 
-from market_simulator.core.exact import MAX_EXACT_DIGITS, exact_add, exact_mul, exact_sub
-from market_simulator.core.types import OrderType, TradeType
+from market_simulator.core.exact import (
+    MAX_EXACT_DIGITS,
+    STATS,
+    exact_add,
+    exact_eval,
+    exact_mul,
+    exact_sub,
+)
+from market_simulator.core.types import InFlightOrder, OrderStatus, OrderType, TradeType
 from market_simulator.hb_compat.sandbox_engine import SandboxConfig, SandboxEngine
 from market_simulator.replay.replay_source import ReplayDataSource
 from market_simulator.simulator.exchange import SimulatedExchange, SimulatedExchangeConfig
@@ -126,3 +133,65 @@ def test_replay_runner_over_float_derived_depth_completes() -> None:
     result = engine.run(on_tick=on_tick)
     assert result.orders_filled == 1
     assert result.ticks_processed > 0
+
+
+def _ordinary_levels() -> list[tuple[Decimal, Decimal]]:
+    return [(D("100") + D(i) / D(10), D("0.5") + D(i) / D(100)) for i in range(100)]
+
+
+def test_ordinary_decimal_depth_takes_the_fast_path_only() -> None:
+    levels = _ordinary_levels()
+    fast_before, fallback_before = STATS["fast"], STATS["fallback"]
+    for _ in range(50):
+        _walk_levels(levels, D("1000"))
+    assert STATS["fallback"] == fallback_before  # no exact-path recomputation
+    assert STATS["fast"] - fast_before == 50
+
+
+def test_fast_and_exact_paths_agree_on_float_derived_depth() -> None:
+    levels = [(D(100 + i * 0.1), D(0.01 * (i + 1))) for i in range(40)]
+    # Default precision rounds -> fallback to the exact path.
+    fallback_before = STATS["fallback"]
+    exact_result = _walk_levels(levels, D(10_000))
+    assert STATS["fallback"] == fallback_before + 1
+    # Ambient precision large enough to be exact -> fast path.
+    fast_before = STATS["fast"]
+    with localcontext() as ctx:
+        ctx.prec = 600
+        fast_result = _walk_levels(levels, D(10_000))
+    assert STATS["fast"] == fast_before + 1
+    assert fast_result == exact_result
+    assert Fraction(exact_result[1]) == sum(Fraction(p) * Fraction(q) for p, q in levels)
+
+
+def test_exact_eval_falls_back_when_rounding_would_occur() -> None:
+    def fn(add, sub, mul):  # type: ignore[no-untyped-def]
+        return mul(D("1.00000000000000000000000001"), D("1.00000000000000000000000001"))
+
+    before = STATS["fallback"]
+    assert exact_eval(fn) == D("1.0000000000000000000000000200000000000000000000000001")
+    assert STATS["fallback"] == before + 1
+
+
+def test_canonical_bridge_round_trips_exact_filled_quote() -> None:
+    from market_simulator.hb_compat.canonical import (
+        in_flight_order_from_canonical,
+        in_flight_order_to_canonical,
+    )
+
+    order = InFlightOrder(
+        client_order_id="o1",
+        trading_pair=PAIR,
+        order_type=OrderType.MARKET,
+        trade_type=TradeType.BUY,
+        amount=D("6"),
+        price=D("0"),
+        status=OrderStatus.FILLED,
+    )
+    order.commit_fill(order.plan_fill(D("11") / D("6"), D("6"), D("0"), quote_value=D("11")))
+    assert order.filled_quote == D("11")
+    canonical = in_flight_order_to_canonical(order)
+    assert canonical.executed_amount_quote == D("11")  # exact, not VWAP x amount (rounded)
+    restored = in_flight_order_from_canonical(canonical)
+    assert restored.filled_quote == D("11")
+    assert restored.filled_amount == D("6")

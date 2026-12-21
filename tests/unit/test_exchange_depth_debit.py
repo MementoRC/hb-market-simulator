@@ -373,10 +373,10 @@ def test_late_planning_failure_leaves_everything_unchanged(
     events.clear()
     before = _state(ex)
 
-    def boom(a: Decimal, b: Decimal) -> Decimal:
+    def boom(fn: object) -> object:
         raise ArithmeticError("order plan boom")
 
-    monkeypatch.setattr(types_module, "exact_add", boom)
+    monkeypatch.setattr(types_module, "exact_eval", boom)
     with pytest.raises(ArithmeticError, match="order plan boom"):
         ex.process_tick(1.0)
     assert _state(ex) == before
@@ -641,6 +641,82 @@ def test_uncapped_fill_keeps_callers_price_under_higher_precision_and_trapped_in
         ex.buy(PAIR, qty, OrderType.MARKET, D("0"))
     assert fills == [(price, qty)]
     assert _asks(ex) == {}
+
+
+def test_depth_fill_settles_on_exact_level_quote_not_rounded_vwap() -> None:
+    # 1@1 + 5@2: VWAP = 11/6 (rounded); the debit must be exactly 11.
+    ex, fills = _exchange(
+        OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("1"), D("1")), (D("2"), D("5"))]
+    )
+    completed: list[object] = []
+    ex.add_listener(MarketEvent.BuyOrderCompleted, completed.append)
+    usdt_before, btc_before = ex.get_balance("USDT"), ex.get_balance("BTC")
+    order_id = ex.buy(PAIR, D("6"), OrderType.MARKET, D("0"))
+    assert usdt_before - ex.get_balance("USDT") == D("11")
+    assert ex.get_balance("BTC") - btc_before == D("6")
+    order = ex.get_in_flight_order(order_id)
+    assert order is not None and order.filled_quote == D("11")
+    (event,) = completed
+    assert event.quote_amount == D("11")  # type: ignore[attr-defined]
+    assert fills[0][0] == D("11") / D("6")  # the reported price is the rounded VWAP
+
+
+def test_asymmetric_multi_level_sell_credits_exact_quote() -> None:
+    bids = [(D("11.7"), D("1.1")), (D("9.3"), D("0.7")), (D("7.1"), D("0.3"))]
+    ex, _ = _exchange(OrderBookDepthEngine(), bids, [(D("200"), D("5"))])
+    usdt_before = ex.get_balance("USDT")
+    ex.sell(PAIR, D("2.1"), OrderType.MARKET, D("0"))
+    # 1.1*11.7 + 0.7*9.3 + 0.3*7.1 = 12.87 + 6.51 + 2.13
+    assert ex.get_balance("USDT") - usdt_before == D("21.51")
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        # The book's 101 level holds 1; the matcher reports consuming 2.
+        MatchResult(D("101"), D("2"), consumed_levels=((D("101"), D("2")),)),
+        MatchResult(D("150"), D("2"), consumed_levels=((D("150"), D("2")),)),
+    ],
+    ids=["over-consumed-level", "missing-level"],
+)
+def test_matcher_over_consumption_or_missing_level_is_rejected(result: MatchResult) -> None:
+    ex, events = _resting_buy_exchange(_StubEngine(None), amount="2")
+    ex._matching_engine = _StubEngine(result)
+    before = _full_state(ex)
+    with pytest.raises(ValueError):
+        ex.process_tick(1.0)
+    assert _full_state(ex) == before
+    assert events == []
+
+
+def test_cancel_failure_leaves_order_open_and_emits_nothing() -> None:
+    price = D("1" + "0" * 599)  # 600-digit price
+    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("2" + "0" * 599), D("5"))])
+    ex._balance_manager.set_initial_balances({"USDT": D("1E+700"), "BTC": D("100")})
+    cancelled: list[object] = []
+    ex.add_listener(MarketEvent.OrderCancelled, cancelled.append)
+    ex._trading_rules.clear()  # no price/amount quantization of the 600-digit price
+    order_id = ex.buy(PAIR, D("1"), OrderType.LIMIT, price)
+    order = ex.in_flight_orders[order_id]
+    order.filled_amount = D("1E-500")  # partially filled: remaining needs 500+ digits
+    order.status = OrderStatus.PARTIALLY_FILLED
+    before = (order.status, ex._balance_manager._balances["USDT"].locked)
+    with pytest.raises(ArithmeticError):
+        ex.cancel(PAIR, order_id)
+    assert (order.status, ex._balance_manager._balances["USDT"].locked) == before
+    assert order.is_open
+    assert cancelled == []
+
+
+def test_cancel_still_releases_collateral_and_emits() -> None:
+    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("101"), D("5"))])
+    cancelled: list[object] = []
+    ex.add_listener(MarketEvent.OrderCancelled, cancelled.append)
+    order_id = ex.buy(PAIR, D("1"), OrderType.LIMIT, D("90"))
+    assert ex.get_available_balance("USDT") == D("10000000") - D("90")
+    ex.cancel(PAIR, order_id)
+    assert ex.get_available_balance("USDT") == D("10000000")
+    assert len(cancelled) == 1
 
 
 def test_match_result_consumed_levels_defaults_to_none() -> None:

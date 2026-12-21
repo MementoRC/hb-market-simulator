@@ -15,7 +15,7 @@ from enum import Enum
 from typing import Any
 
 from market_simulator.core.events import MarketEvent, SimulatorEvent
-from market_simulator.core.exact import exact_mul, exact_sub, exact_sum
+from market_simulator.core.exact import ArithOp, exact_eval, exact_mul, exact_sub
 from market_simulator.core.types import (
     InFlightOrder,
     OrderStatus,
@@ -44,12 +44,15 @@ def _trim_levels(
     levels: tuple[tuple[Decimal, Decimal], ...],
     fill_amount: Decimal,
     fill_price: Decimal,
-) -> tuple[tuple[tuple[Decimal, Decimal], ...], Decimal]:
+) -> tuple[tuple[tuple[Decimal, Decimal], ...], Decimal, Decimal | None]:
     """Trim a depth breakdown to the applied fill qty, in walk order (best price first).
 
     Full levels are kept until the quantity is used up, then one partial level, then
     nothing. If the breakdown exceeded ``fill_amount`` (the fill was capped), the price
     becomes the VWAP of the trimmed levels; otherwise ``fill_price`` is returned as is.
+    Also returns the EXACT quote value of the kept levels (sum of price x qty), which is
+    what balances and cumulative quote settle on; ``None`` for an empty breakdown
+    (settled at ``fill_price`` x amount).
     """
     # Validate the matcher's report before trusting it: never drop or reinterpret a level.
     if not fill_price.is_finite() or fill_price <= 0:
@@ -60,17 +63,28 @@ def _trim_levels(
         if price < 0 or qty < 0:
             raise ValueError(f"negative level in breakdown: {price} x {qty}")
 
-    # All sums/products are operand-sized exact (core.exact): nothing is rounded away,
-    # and only a pathological span raises (before any mutation).
-    kept: list[tuple[Decimal, Decimal]] = []
-    remaining = fill_amount
-    total = exact_sum(qty for _price, qty in levels)
+    # All sums/products are exact (core.exact: fast path when the ambient context is
+    # already exact, operand-sized contexts otherwise); only a pathological span raises,
+    # before any mutation.
+    def arith(
+        add: ArithOp, sub: ArithOp, mul: ArithOp
+    ) -> tuple[Decimal, list[tuple[Decimal, Decimal]], Decimal, Decimal]:
+        total = Decimal("0")
+        for _price, qty in levels:
+            total = add(total, qty)
+        kept: list[tuple[Decimal, Decimal]] = []
+        left = fill_amount
+        cost = Decimal("0")
+        for price, qty in levels:
+            take = min(qty, left)
+            if take > 0:
+                kept.append((price, take))
+                left = sub(left, take)
+                cost = add(cost, mul(price, take))
+        return total, kept, left, cost
+
+    total, kept, remaining, quote = exact_eval(arith)
     capped = total > fill_amount
-    for price, qty in levels:
-        take = min(qty, remaining)
-        if take > 0:
-            kept.append((price, take))
-            remaining = exact_sub(remaining, take)
 
     # A non-empty breakdown must cover exactly the applied quantity.
     if levels and remaining != 0:
@@ -78,15 +92,16 @@ def _trim_levels(
             f"breakdown covers {exact_sub(fill_amount, remaining)} of a {fill_amount} fill"
         )
 
+    if not levels:
+        return (), fill_price, None
     if not capped:
-        # Nothing was trimmed: keep the caller's (already computed) price.
-        return tuple(kept), fill_price
-    cost = exact_sum(exact_mul(price, take) for price, take in kept)
+        # Nothing was trimmed: keep the caller's (already computed) reported price.
+        return tuple(kept), fill_price, quote
     # VWAP is a reported value: rounded in the caller's context.
-    fill_price = cost / fill_amount
+    fill_price = quote / fill_amount
     if not fill_price.is_finite() or fill_price <= 0:
         raise ValueError(f"trimmed fill price must be finite and positive, got {fill_price}")
-    return tuple(kept), fill_price
+    return tuple(kept), fill_price, quote
 
 
 @dataclass
@@ -400,12 +415,13 @@ class SimulatedExchange:
 
     def cancel(self, trading_pair: str, client_order_id: str) -> None:
         """Cancel an open order."""
-        order = self._order_tracker.cancel_order(client_order_id, timestamp=self._current_timestamp)
-        if order is None:
+        order = self._order_tracker.get_order(client_order_id)
+        if order is None or not order.is_open:
             logger.warning("Cannot cancel order %s: not found or already done", client_order_id)
             return
 
-        # Release locked collateral.
+        # Release locked collateral (computed first: cancel is all-or-nothing, so a
+        # failure leaves the order open, its lock unchanged and no event emitted).
         # For conditional BUY orders the collateral was locked at trigger_price,
         # so we must release the same amount.
         if order.trade_type == TradeType.BUY:
@@ -420,7 +436,9 @@ class SimulatedExchange:
             locked_currency = order.base_asset
             locked_amount = order.remaining_amount
 
-        self._balance_manager.apply_cancel(locked_currency, locked_amount)
+        release_plan = self._balance_manager.plan_release(locked_currency, locked_amount)
+        self._order_tracker.cancel_order(client_order_id, timestamp=self._current_timestamp)
+        self._balance_manager.commit_release(release_plan)
 
         # Clean up any trailing stop reference for cancelled conditional orders.
         if order.order_type.is_conditional_type() and isinstance(
@@ -829,8 +847,14 @@ class SimulatedExchange:
         fill_amount = min(fill_amount, order.remaining_amount)
         if fill_amount <= 0:
             return None
+        fill_quote: Decimal | None = None
         if consumed_levels is not None:
-            consumed_levels, fill_price = _trim_levels(consumed_levels, fill_amount, fill_price)
+            consumed_levels, fill_price, fill_quote = _trim_levels(
+                consumed_levels, fill_amount, fill_price
+            )
+        if fill_quote is None:
+            # No breakdown (or an empty one): settle at the reported price x amount.
+            fill_quote = exact_mul(fill_price, fill_amount)
         now = self._current_timestamp if timestamp is None else timestamp
         # Calculate fee
         fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
@@ -858,7 +882,9 @@ class SimulatedExchange:
                 # those levels. An empty breakdown debits nothing, because falling back to a
                 # single debit at fill_price could hit a level the matcher never consumed.
                 # Last trade price is the reported (VWAP) fill price; levels stay untouched.
-                book_plan = order_book.plan_debits(consumed_levels, order.trade_type)
+                # Matcher-reported levels are authoritative: over-consumption or a missing
+                # level is an error (strict), unlike lenient replay/fallback debits.
+                book_plan = order_book.plan_debits(consumed_levels, order.trade_type, strict=True)
             else:
                 book_plan = order_book.plan_debits(((fill_price, fill_amount),), order.trade_type)
 
@@ -870,8 +896,9 @@ class SimulatedExchange:
             fee_amount=fee_amount,
             fee_currency=fee_currency,
             is_buy=order.trade_type == TradeType.BUY,
+            quote_value=fill_quote,
         )
-        order_plan = order.plan_fill(fill_price, fill_amount, fee_amount)
+        order_plan = order.plan_fill(fill_price, fill_amount, fee_amount, quote_value=fill_quote)
         # OrderCompleted payload value, computed now (only if this fill completes the
         # order) so no arithmetic runs after commit.
         completed_quote_amount = order_plan[4] if order_plan[3] == OrderStatus.FILLED else None

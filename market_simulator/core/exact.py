@@ -10,12 +10,15 @@ construction. A very large sanity cap guards pathological spans (``1E-999999 +
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Callable, Iterable
 from decimal import (
     MAX_EMAX,
     MIN_EMIN,
+    Clamped,
     Decimal,
     Inexact,
+    Overflow,
     Rounded,
     Subnormal,
     Underflow,
@@ -83,3 +86,33 @@ def exact_sum(values: Iterable[Decimal]) -> Decimal:
     for value in values:
         total = exact_add(total, value)
     return total
+
+
+# Fast-path bookkeeping (observable by tests): how often a whole computation was
+# already exact in the ambient context vs. had to be recomputed with sized contexts.
+STATS: dict[str, int] = {"fast": 0, "fallback": 0}
+
+_ROUNDING_SIGNALS = (Inexact, Rounded, Overflow, Underflow, Subnormal, Clamped)
+
+type ArithOp = Callable[[Decimal, Decimal], Decimal]
+
+
+def exact_eval[T](fn: Callable[[ArithOp, ArithOp, ArithOp], T]) -> T:
+    """Evaluate ``fn(add, sub, mul)`` exactly, with a fast path for ordinary values.
+
+    First ``fn`` runs once with plain operators in a scratch copy of the ambient
+    context (traps for rounding signals off, flags cleared). If no rounding signal was
+    raised the result is already exact and is returned. Otherwise ``fn`` is re-run with
+    the operand-sized exact operators, so the result is identical to the exact path.
+    """
+    with localcontext() as ctx:
+        ctx.clear_flags()
+        for signal in _ROUNDING_SIGNALS:
+            ctx.traps[signal] = False
+        result = fn(operator.add, operator.sub, operator.mul)
+        clean = not any(ctx.flags[signal] for signal in _ROUNDING_SIGNALS)
+    if clean:
+        STATS["fast"] += 1
+        return result
+    STATS["fallback"] += 1
+    return fn(exact_add, exact_sub, exact_mul)

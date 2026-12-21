@@ -180,9 +180,17 @@ class SimulatedOrderBook:
         self.commit_debits(plan, side, price)
 
     def plan_debits(
-        self, levels: tuple[tuple[Decimal, Decimal], ...], side: TradeType
+        self,
+        levels: tuple[tuple[Decimal, Decimal], ...],
+        side: TradeType,
+        strict: bool = False,
     ) -> dict[Decimal, Decimal]:
         """Compute the post-debit quantity per level without mutating the book.
+
+        ``strict`` (matcher-reported, authoritative breakdowns) rejects a debit larger
+        than a level's available quantity, or against a missing/already-consumed level,
+        with ``ValueError``. The default is lenient: replay trades may legitimately
+        exceed the visible depth (hidden liquidity), so they clamp/skip as before.
 
         Raises (leaving the book untouched) if any debit cannot be computed:
         ``ValueError`` for a non-finite price/quantity or a quantity <= 0,
@@ -205,10 +213,16 @@ class SimulatedOrderBook:
                 continue  # no-op debit (the trade price is still recorded on commit)
             current = plan.get(level_price, book.get(level_price))
             if current is None or current <= 0:
+                if strict:
+                    raise ValueError(f"matcher consumed a missing/empty level at {level_price}")
                 continue
             remaining = _exact_sub(current, level_qty)
             if not remaining.is_finite():
                 raise ValueError(f"non-finite remaining at level {level_price}: {remaining}")
+            if strict and remaining < 0:
+                raise ValueError(
+                    f"matcher consumed {level_qty} at {level_price} but only {current} is available"
+                )
             plan[level_price] = remaining
         return plan
 

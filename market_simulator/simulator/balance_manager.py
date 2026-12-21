@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
-from market_simulator.core.exact import exact_add, exact_mul, exact_sub
+from market_simulator.core.exact import ArithOp, exact_add, exact_eval, exact_sub
 
 
 @dataclass
@@ -115,42 +115,49 @@ class BalanceManager:
         fee_amount: Decimal,
         fee_currency: str,
         is_buy: bool,
+        quote_value: Decimal | None = None,
     ) -> dict[str, tuple[TokenBalance, Decimal, Decimal]]:
         """Compute the post-fill ``(balance, total, locked)`` per currency without mutating.
 
         All arithmetic is exact (operand-sized) and any missing ``TokenBalance`` is
         constructed here (unregistered), so :meth:`commit_fill` only assigns.
         """
-        work: dict[str, tuple[TokenBalance, Decimal, Decimal]] = {}
-
-        def get(currency: str) -> tuple[TokenBalance, Decimal, Decimal]:
-            if currency in work:
-                return work[currency]
-            bal = self._balances.get(currency)
-            if bal is None:
-                bal = TokenBalance()
-            return bal, bal.total, bal.locked
-
-        quote_value = exact_mul(price, amount)
-        if is_buy:
-            bal, total, locked = get(quote_currency)
-            work[quote_currency] = (
-                bal,
-                exact_sub(total, quote_value),
-                exact_sub(locked, quote_value),
-            )
-            bal, total, locked = get(base_currency)
-            work[base_currency] = (bal, exact_add(total, amount), locked)
-        else:
-            bal, total, locked = get(base_currency)
-            work[base_currency] = (bal, exact_sub(total, amount), exact_sub(locked, amount))
-            bal, total, locked = get(quote_currency)
-            work[quote_currency] = (bal, exact_add(total, quote_value), locked)
-
+        # Stage balance objects first (missing ones are constructed, unregistered).
+        currencies = [base_currency, quote_currency]
         if fee_amount > 0:
-            bal, total, locked = get(fee_currency)
-            work[fee_currency] = (bal, exact_sub(total, fee_amount), locked)
-        return work
+            currencies.append(fee_currency)
+        bals: dict[str, TokenBalance] = {}
+        for currency in currencies:
+            if currency not in bals:
+                existing = self._balances.get(currency)
+                bals[currency] = existing if existing is not None else TokenBalance()
+
+        def arith(add: ArithOp, sub: ArithOp, mul: ArithOp) -> dict[str, tuple[Decimal, Decimal]]:
+            work: dict[str, tuple[Decimal, Decimal]] = {}
+
+            def get(currency: str) -> tuple[Decimal, Decimal]:
+                if currency in work:
+                    return work[currency]
+                return bals[currency].total, bals[currency].locked
+
+            qv = mul(price, amount) if quote_value is None else quote_value
+            if is_buy:
+                total, locked = get(quote_currency)
+                work[quote_currency] = (sub(total, qv), sub(locked, qv))
+                total, locked = get(base_currency)
+                work[base_currency] = (add(total, amount), locked)
+            else:
+                total, locked = get(base_currency)
+                work[base_currency] = (sub(total, amount), sub(locked, amount))
+                total, locked = get(quote_currency)
+                work[quote_currency] = (add(total, qv), locked)
+            if fee_amount > 0:
+                total, locked = get(fee_currency)
+                work[fee_currency] = (sub(total, fee_amount), locked)
+            return work
+
+        values = exact_eval(arith)
+        return {c: (bals[c], total, locked) for c, (total, locked) in values.items()}
 
     def commit_fill(self, plan: dict[str, tuple[TokenBalance, Decimal, Decimal]]) -> None:
         """Assign a plan from :meth:`plan_fill` (pure assignment, cannot raise)."""
@@ -158,6 +165,18 @@ class BalanceManager:
             bal.total = total
             bal.locked = locked
             self._balances[currency] = bal
+
+    def plan_release(self, currency: str, amount: Decimal) -> tuple[TokenBalance, Decimal] | None:
+        """Compute the locked amount after releasing ``amount`` (no mutation); None if unknown."""
+        bal = self._balances.get(currency)
+        if bal is None:
+            return None
+        return bal, max(Decimal("0"), exact_sub(bal.locked, amount))
+
+    def commit_release(self, plan: tuple[TokenBalance, Decimal] | None) -> None:
+        """Assign a plan from :meth:`plan_release` (cannot raise)."""
+        if plan is not None:
+            plan[0].locked = plan[1]
 
     def apply_cancel(self, currency: str, locked_amount: Decimal) -> None:
         """Release collateral on order cancellation."""

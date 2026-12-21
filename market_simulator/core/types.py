@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum, auto
 
-from market_simulator.core.exact import exact_add, exact_mul, exact_sub
+from market_simulator.core.exact import ArithOp, exact_eval, exact_mul, exact_sub
 from market_simulator.hb_compat.common import OrderType, PositionAction, PriceType, TradeType
 
 __all__ = [
@@ -111,6 +111,11 @@ class InFlightOrder:
     # Exact cumulative quote value of all fills (filled_price is its rounded average).
     filled_quote: Decimal = Decimal("0")
 
+    def __post_init__(self) -> None:
+        if self.filled_amount > 0 and self.filled_quote == 0:
+            # Built without a cumulative quote (legacy/bridge): derive it exactly.
+            self.filled_quote = exact_mul(self.filled_price, self.filled_amount)
+
     @property
     def is_conditional(self) -> bool:
         return self.order_type.is_conditional_type()
@@ -144,28 +149,40 @@ class InFlightOrder:
         self.commit_fill(self.plan_fill(fill_price, fill_amount, fee))
 
     def plan_fill(
-        self, fill_price: Decimal, fill_amount: Decimal, fee: Decimal
+        self,
+        fill_price: Decimal,
+        fill_amount: Decimal,
+        fee: Decimal,
+        quote_value: Decimal | None = None,
     ) -> tuple[Decimal, Decimal, Decimal, OrderStatus, Decimal]:
         """Compute ``(filled_amount, filled_price, fee_paid, status, filled_quote)`` purely.
 
         Quantities (executed base amount, cumulative quote, fees) and completion are exact;
         only the reported average price (VWAP) is rounded, in the caller's context.
+        ``quote_value`` is the exact quote of this fill (sum of level price x qty for a
+        depth fill); it defaults to ``fill_price * fill_amount``.
         """
-        prev_quote = self.filled_quote
-        if self.filled_amount > 0 and prev_quote == 0:
-            # Order restored without a cumulative quote: derive it from the VWAP.
-            prev_quote = exact_mul(self.filled_price, self.filled_amount)
-        filled_quote = exact_add(prev_quote, exact_mul(fill_price, fill_amount))
-        filled_amount = exact_add(self.filled_amount, fill_amount)
+
+        def arith(
+            add: ArithOp, sub: ArithOp, mul: ArithOp
+        ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+            prev_quote = self.filled_quote
+            if self.filled_amount > 0 and prev_quote == 0:
+                # Order restored without a cumulative quote: derive it from the VWAP.
+                prev_quote = mul(self.filled_price, self.filled_amount)
+            this_quote = mul(fill_price, fill_amount) if quote_value is None else quote_value
+            return (
+                add(self.filled_amount, fill_amount),
+                add(prev_quote, this_quote),
+                add(self.fee_paid, fee),
+                sub(self.amount, add(self.filled_amount, fill_amount)),
+            )
+
+        filled_amount, filled_quote, fee_paid, remainder = exact_eval(arith)
         filled_price = self.filled_price
         if filled_amount > 0:
             filled_price = filled_quote / filled_amount
-        fee_paid = exact_add(self.fee_paid, fee)
-        status = (
-            OrderStatus.FILLED
-            if exact_sub(self.amount, filled_amount) <= 0
-            else OrderStatus.PARTIALLY_FILLED
-        )
+        status = OrderStatus.FILLED if remainder <= 0 else OrderStatus.PARTIALLY_FILLED
         return filled_amount, filled_price, fee_paid, status, filled_quote
 
     def commit_fill(self, plan: tuple[Decimal, Decimal, Decimal, OrderStatus, Decimal]) -> None:

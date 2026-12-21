@@ -16,9 +16,9 @@ Field                                  Handling
 =====================================  ===================================================
 trigger_price, trail_amount,           Dropped (DTP has no conditional-order fields).
 watermark                              Order type is kept; they come back as None.
-filled_price (VWAP)                    Folded into ``executed_amount_quote`` (filled * VWAP);
-                                       restored as quote / base (exact when the division
-                                       is clean within Decimal context precision).
+filled_quote (exact cumulative quote)  Carried as ``executed_amount_quote`` and restored
+                                       exactly; filled_price (VWAP) comes back as
+                                       quote / base (rounded in the caller's context).
 fee_paid                               Dropped: DTP keeps fees per fill (``order_fills``),
                                        which a sim order lacks. Back: 0 unless passed in.
 OrderStatus vs OrderState              Forward via ``_STATE_MAP`` (CANCELLED -> CANCELED).
@@ -47,6 +47,7 @@ from data_type_primitives import (
 from data_type_primitives import InFlightOrder as CanonicalInFlightOrder
 
 from market_simulator.connector.core import _STATE_MAP
+from market_simulator.core.exact import exact_mul
 from market_simulator.core.types import InFlightOrder, OrderStatus, TradeFee
 
 __all__ = [
@@ -74,7 +75,13 @@ def in_flight_order_to_canonical(order: InFlightOrder) -> CanonicalInFlightOrder
         position=order.position_action,
     )
     canonical.executed_amount_base = order.filled_amount
-    canonical.executed_amount_quote = order.filled_amount * order.filled_price
+    # Exact cumulative quote (not the rounded VWAP x amount); derived exactly for orders
+    # built without one.
+    canonical.executed_amount_quote = (
+        order.filled_quote
+        if order.filled_quote != 0 or order.filled_amount == 0
+        else exact_mul(order.filled_price, order.filled_amount)
+    )
     canonical.last_update_timestamp = order.last_update_timestamp
     return canonical
 
@@ -105,6 +112,7 @@ def in_flight_order_from_canonical(
         status=status,
         filled_amount=base,
         filled_price=filled_price,
+        filled_quote=order.executed_amount_quote,
         fee_paid=fee_paid,
         creation_timestamp=order.creation_timestamp,
         last_update_timestamp=order.last_update_timestamp,

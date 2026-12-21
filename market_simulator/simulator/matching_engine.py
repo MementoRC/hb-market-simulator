@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from decimal import Decimal
 from typing import override
 
-from market_simulator.core.exact import exact_add, exact_mul, exact_sub
+from market_simulator.core.exact import ArithOp, exact_eval
 from market_simulator.core.types import InFlightOrder, MatchResult, OrderType, TradeType
 from market_simulator.simulator.order_book import SimulatedOrderBook
 
@@ -27,20 +27,30 @@ def _walk_levels(
     walk. Callers round the final VWAP in their own context.
     Returns ``(filled_amount, total_cost, consumed, remaining)``.
     """
-    filled_amount = Decimal("0")
-    total_cost = Decimal("0")
-    consumed: list[tuple[Decimal, Decimal]] = []
-    for price, qty in levels:
-        if price_ok is not None and not price_ok(price):
-            break
-        fill = min(remaining, qty)
-        total_cost = exact_add(total_cost, exact_mul(fill, price))
-        filled_amount = exact_add(filled_amount, fill)
-        remaining = exact_sub(remaining, fill)
-        consumed.append((price, fill))
-        if remaining <= 0:
-            break
-    return filled_amount, total_cost, consumed, remaining
+    level_list = list(levels)
+
+    def walk(
+        add: ArithOp, sub: ArithOp, mul: ArithOp
+    ) -> tuple[Decimal, Decimal, list[tuple[Decimal, Decimal]], Decimal]:
+        left = remaining
+        filled_amount = Decimal("0")
+        total_cost = Decimal("0")
+        consumed: list[tuple[Decimal, Decimal]] = []
+        for price, qty in level_list:
+            if price_ok is not None and not price_ok(price):
+                break
+            fill = min(left, qty)
+            total_cost = add(total_cost, mul(fill, price))
+            filled_amount = add(filled_amount, fill)
+            left = sub(left, fill)
+            consumed.append((price, fill))
+            if left <= 0:
+                break
+        return filled_amount, total_cost, consumed, left
+
+    # Ordinary decimal depth is exact in the ambient context (fast path); anything
+    # that would round is recomputed with operand-sized exact operators.
+    return exact_eval(walk)
 
 
 class MatchingEngine(ABC):
