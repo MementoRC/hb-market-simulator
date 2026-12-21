@@ -422,6 +422,126 @@ def test_partial_fill_does_not_compute_completed_quote_amount() -> None:
     assert plan is not None and plan.completed_quote_amount is None
 
 
+def _full_state(ex: SimulatedExchange) -> tuple[object, ...]:
+    orders = {
+        oid: (o.status, o.filled_amount, o.filled_price, o.fee_paid)
+        for oid, o in ex.in_flight_orders.items()
+    }
+    return (
+        dict(ex.get_all_balances()),
+        ex.get_available_balance("USDT"),
+        ex.get_available_balance("BTC"),
+        orders,
+        _asks(ex),
+        _bids(ex),
+        ex.get_order_book(PAIR).last_trade_price,
+        dict(ex._last_fill_epoch),
+        ex._trade_counter,
+    )
+
+
+def _resting_buy_exchange(
+    engine: MatchingEngine, fee_model: ZeroFeeModel | None = None
+) -> tuple[SimulatedExchange, list[object]]:
+    """Exchange with one resting limit buy that fills on the next tick; records all events."""
+    ex, _ = _exchange(
+        engine, [(D("99"), D("5"))], [(D("101"), D("1")), (D("103"), D("1"))], fee_model=fee_model
+    )
+    events: list[object] = []
+    for tag in (
+        MarketEvent.OrderFilled,
+        MarketEvent.BuyOrderCompleted,
+    ):
+        ex.add_listener(tag, events.append)
+    ex.buy(PAIR, D("1"), OrderType.LIMIT, D("110"))
+    return ex, events
+
+
+def test_fee_currency_lookup_failure_leaves_state_unchanged() -> None:
+    class _Fee:
+        total_flat_fee = D("0")
+
+        @property
+        def flat_fees(self) -> list[object]:
+            raise RuntimeError("fee boom")
+
+    class _BoomFeeModel(ZeroFeeModel):
+        def calculate_fee(self, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+            return _Fee()
+
+    ex, events = _resting_buy_exchange(OrderBookDepthEngine(), _BoomFeeModel())
+    before = _full_state(ex)
+    with pytest.raises(RuntimeError, match="fee boom"):
+        ex.process_tick(1.0)
+    assert _full_state(ex) == before
+    assert events == []
+
+
+@pytest.mark.parametrize("cls_name", ["OrderFilledEvent", "OrderCompletedEvent"])
+def test_event_payload_construction_failure_leaves_state_unchanged(
+    monkeypatch: pytest.MonkeyPatch, cls_name: str
+) -> None:
+    import market_simulator.simulator.exchange as exchange_module
+
+    ex, events = _resting_buy_exchange(OrderBookDepthEngine())
+    before = _full_state(ex)
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("payload boom")
+
+    monkeypatch.setattr(exchange_module, cls_name, boom)
+    with pytest.raises(RuntimeError, match="payload boom"):
+        ex.process_tick(1.0)
+    assert _full_state(ex) == before
+    assert events == []
+
+
+def test_sub_precision_level_is_consumed_not_lost() -> None:
+    tiny = D("1E-29")  # 1 + 1E-29 needs 30 digits: lost at default precision 28
+    ex, fills = _exchange(
+        OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("101"), D("1")), (D("103"), tiny)]
+    )
+    _buy(ex, "2")
+    assert _asks(ex) == {}
+    assert fills[0][1] == D("1.00000000000000000000000000001")
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        MatchResult(D("101"), D("1"), consumed_levels=((D("101"), D("-1")),)),
+        MatchResult(D("101"), D("1"), consumed_levels=((D("101"), D("Infinity")),)),
+        MatchResult(D("101"), D("1"), consumed_levels=((D("NaN"), D("1")),)),
+        MatchResult(D("NaN"), D("1"), consumed_levels=((D("101"), D("1")),)),
+    ],
+    ids=["negative-qty", "inf-qty", "nan-level-price", "nan-fill-price"],
+)
+def test_invalid_breakdown_is_rejected_with_state_unchanged(result: MatchResult) -> None:
+    ex, events = _resting_buy_exchange(_StubEngine(None))
+    ex._matching_engine = _StubEngine(result)
+    before = _full_state(ex)
+    with pytest.raises(ValueError):
+        ex.process_tick(1.0)
+    assert _full_state(ex) == before
+    assert events == []
+
+
+def test_uncapped_fill_keeps_callers_price_under_higher_precision_and_trapped_inexact() -> None:
+    price = D("1." + "2" * 117)  # 118 digits
+    qty = D("3.444")  # amounts are quantized to 3 decimals; product has 122 digits > 120
+    ex, fills = _exchange(
+        _StubEngine(MatchResult(price, qty, consumed_levels=((price, qty),))),
+        [(D("99"), D("5"))],
+        [(price, qty)],
+    )
+    with localcontext() as ctx:
+        ctx.prec = 200
+        ctx.traps[Inexact] = True
+        ex.buy(PAIR, qty, OrderType.MARKET, D("0"))
+    assert fills == [(price, qty)]
+    assert _asks(ex) == {}
+
+
 def test_match_result_consumed_levels_defaults_to_none() -> None:
     assert MatchResult(fill_price=D("1"), fill_amount=D("1")).consumed_levels is None
 

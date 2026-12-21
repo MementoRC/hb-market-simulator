@@ -6,12 +6,44 @@ Pluggable strategies for determining when and at what price orders fill.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
-from decimal import Decimal
+from collections.abc import Callable, Iterable
+from decimal import Decimal, Inexact, localcontext
 from typing import override
 
 from market_simulator.core.types import InFlightOrder, MatchResult, OrderType, TradeType
 from market_simulator.simulator.order_book import SimulatedOrderBook
+
+_WALK_PRECISION = 120
+
+
+def _walk_levels(
+    levels: Iterable[tuple[Decimal, Decimal]],
+    remaining: Decimal,
+    price_ok: Callable[[Decimal], bool] | None = None,
+) -> tuple[Decimal, Decimal, list[tuple[Decimal, Decimal]], Decimal]:
+    """Walk depth levels, summing quantity and cost exactly.
+
+    Inexact is trapped at ``_WALK_PRECISION`` digits, so a sum that cannot be
+    represented raises instead of silently rounding away part of a consumed level.
+    Returns ``(filled_amount, total_cost, consumed, remaining)``.
+    """
+    filled_amount = Decimal("0")
+    total_cost = Decimal("0")
+    consumed: list[tuple[Decimal, Decimal]] = []
+    with localcontext() as ctx:
+        ctx.prec = _WALK_PRECISION
+        ctx.traps[Inexact] = True
+        for price, qty in levels:
+            if price_ok is not None and not price_ok(price):
+                break
+            fill = min(remaining, qty)
+            total_cost += fill * price
+            filled_amount += fill
+            remaining -= fill
+            consumed.append((price, fill))
+            if remaining <= 0:
+                break
+    return filled_amount, total_cost, consumed, remaining
 
 
 class MatchingEngine(ABC):
@@ -294,18 +326,7 @@ class OrderBookDepthEngine(MatchingEngine):
             else order_book.get_depth(TradeType.BUY, levels=100)
         )
 
-        filled_amount = Decimal("0")
-        total_cost = Decimal("0")
-        consumed: list[tuple[Decimal, Decimal]] = []
-
-        for price, qty in levels:
-            fill = min(remaining, qty)
-            total_cost += fill * price
-            filled_amount += fill
-            remaining -= fill
-            consumed.append((price, fill))
-            if remaining <= 0:
-                break
+        filled_amount, total_cost, consumed, remaining = _walk_levels(levels, remaining)
 
         if filled_amount <= 0:
             return None
@@ -335,21 +356,9 @@ class OrderBookDepthEngine(MatchingEngine):
             levels = order_book.get_depth(TradeType.BUY, levels=100)
             price_ok = lambda p: p >= order.price  # noqa: E731
 
-        remaining = order.remaining_amount
-        filled_amount = Decimal("0")
-        total_cost = Decimal("0")
-        consumed: list[tuple[Decimal, Decimal]] = []
-
-        for price, qty in levels:
-            if not price_ok(price):
-                break
-            fill = min(remaining, qty)
-            total_cost += fill * price
-            filled_amount += fill
-            remaining -= fill
-            consumed.append((price, fill))
-            if remaining <= 0:
-                break
+        filled_amount, total_cost, consumed, remaining = _walk_levels(
+            levels, order.remaining_amount, price_ok
+        )
 
         if filled_amount <= 0:
             return None

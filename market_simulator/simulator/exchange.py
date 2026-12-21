@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import Decimal, localcontext
+from decimal import Decimal, Inexact, localcontext
 from enum import Enum
 from typing import Any
 
@@ -52,22 +52,40 @@ def _trim_levels(
     nothing. If the breakdown exceeded ``fill_amount`` (the fill was capped), the price
     becomes the VWAP of the trimmed levels; otherwise ``fill_price`` is returned as is.
     """
+    # Validate the matcher's report before trusting it: never drop or reinterpret a level.
+    if not fill_price.is_finite() or fill_price <= 0:
+        raise ValueError(f"fill price must be finite and positive, got {fill_price}")
+    for price, qty in levels:
+        if not (price.is_finite() and qty.is_finite()):
+            raise ValueError(f"non-finite level in breakdown: {price} x {qty}")
+        if price < 0 or qty < 0:
+            raise ValueError(f"negative level in breakdown: {price} x {qty}")
+
     kept: list[tuple[Decimal, Decimal]] = []
     with localcontext() as ctx:
+        # Exact arithmetic: Inexact is trapped, so an unrepresentable sum raises
+        # (before any mutation) instead of silently losing a reported level.
         ctx.prec = _EXACT_PRECISION
+        ctx.traps[Inexact] = True
         remaining = fill_amount
         total = Decimal("0")
-        cost = Decimal("0")
-        for price, qty in levels:
+        for _price, qty in levels:
             total += qty
+        capped = total > fill_amount
+        for price, qty in levels:
             take = min(qty, remaining)
             if take > 0:
                 kept.append((price, take))
-                cost += price * take
                 remaining -= take
-        capped = total > fill_amount
-    if capped and kept:
-        fill_price = cost / (fill_amount - remaining)
+        if not capped:
+            # Nothing was trimmed: keep the caller's (already computed) price.
+            return tuple(kept), fill_price
+        cost = Decimal("0")
+        for price, take in kept:
+            cost += price * take
+        applied = fill_amount - remaining
+    if kept:
+        fill_price = cost / applied
     return tuple(kept), fill_price
 
 
@@ -77,14 +95,15 @@ class _FillPlan:
 
     fill_price: Decimal
     fill_amount: Decimal
-    fee: TradeFee
-    fee_currency: str
     now: float
     balance_plan: dict[str, tuple[Decimal, Decimal]]
     order_plan: tuple[Decimal, Decimal, Decimal, OrderStatus]
     order_book: SimulatedOrderBook | None
     book_plan: dict[Decimal, Decimal] | None
     completed_quote_amount: Decimal | None
+    trade_counter: int
+    # Prebuilt (event tag, payload) pairs, dispatched in order after the commit.
+    events: list[tuple[Any, Any]]
 
 
 # ---------------------------------------------------------------------------
@@ -771,65 +790,25 @@ class SimulatedExchange:
         self._commit_fill(order, plan)
 
     def _commit_fill(self, order: InFlightOrder, plan: _FillPlan) -> None:
-        """Assign a prepared fill and emit its events (cannot raise before the last assignment)."""
-        fill_price = plan.fill_price
-        fill_amount = plan.fill_amount
-        fee = plan.fee
-        fee_currency = plan.fee_currency
-        now = plan.now
+        """Assign a prepared fill, then dispatch its prebuilt events.
 
-        # Commit: pure assignments only (everything that can raise ran in _prepare_fill).
+        Assignment only: everything fallible (fee lookup, trade id, event payloads)
+        was computed in :meth:`_prepare_fill`.
+        """
         self._last_fill_epoch[order.client_order_id] = self._record_epoch
         self._balance_manager.commit_fill(plan.balance_plan)
         order.commit_fill(plan.order_plan)
-        order.last_update_timestamp = now
+        order.last_update_timestamp = plan.now
 
         # Apply trade to order book (consume liquidity) BEFORE emitting events, so a
         # listener that submits an order synchronously sees only the residual book.
         if plan.order_book is not None and plan.book_plan is not None:
-            plan.order_book.commit_debits(plan.book_plan, order.trade_type, fill_price)
+            plan.order_book.commit_debits(plan.book_plan, order.trade_type, plan.fill_price)
 
-        # Generate trade ID
-        self._trade_counter += 1
-        trade_id = f"TRADE-{self._trade_counter:08d}"
+        self._trade_counter = plan.trade_counter
 
-        # Emit OrderFilled
-        self._event_bus.trigger_event(
-            MarketEvent.OrderFilled,
-            OrderFilledEvent(
-                timestamp=now,
-                order_id=order.client_order_id,
-                trading_pair=order.trading_pair,
-                trade_type=order.trade_type,
-                order_type=order.order_type,
-                fill_price=fill_price,
-                fill_amount=fill_amount,
-                trade_fee=fee,
-                exchange_trade_id=trade_id,
-            ),
-        )
-
-        # If fully filled, emit OrderCompleted
-        if order.status == OrderStatus.FILLED and plan.completed_quote_amount is not None:
-            event_tag = (
-                MarketEvent.BuyOrderCompleted
-                if order.trade_type == TradeType.BUY
-                else MarketEvent.SellOrderCompleted
-            )
-            self._event_bus.trigger_event(
-                event_tag,
-                OrderCompletedEvent(
-                    timestamp=now,
-                    order_id=order.client_order_id,
-                    trading_pair=order.trading_pair,
-                    order_type=order.order_type,
-                    trade_type=order.trade_type,
-                    base_amount=order.filled_amount,
-                    quote_amount=plan.completed_quote_amount,
-                    fee_amount=order.fee_paid,
-                    fee_currency=fee_currency,
-                ),
-            )
+        for tag, payload in plan.events:
+            self._event_bus.trigger_event(tag, payload)
 
     def _prepare_fill(
         self,
@@ -898,15 +877,57 @@ class SimulatedExchange:
         completed_quote_amount = (
             order_plan[0] * order_plan[1] if order_plan[3] == OrderStatus.FILLED else None
         )
+
+        # Trade id and every event payload are built here too, so nothing fallible
+        # remains for the commit.
+        trade_counter = self._trade_counter + 1
+        events: list[tuple[Any, Any]] = [
+            (
+                MarketEvent.OrderFilled,
+                OrderFilledEvent(
+                    timestamp=now,
+                    order_id=order.client_order_id,
+                    trading_pair=order.trading_pair,
+                    trade_type=order.trade_type,
+                    order_type=order.order_type,
+                    fill_price=fill_price,
+                    fill_amount=fill_amount,
+                    trade_fee=fee,
+                    exchange_trade_id=f"TRADE-{trade_counter:08d}",
+                ),
+            )
+        ]
+        if completed_quote_amount is not None:
+            completed_tag = (
+                MarketEvent.BuyOrderCompleted
+                if order.trade_type == TradeType.BUY
+                else MarketEvent.SellOrderCompleted
+            )
+            events.append(
+                (
+                    completed_tag,
+                    OrderCompletedEvent(
+                        timestamp=now,
+                        order_id=order.client_order_id,
+                        trading_pair=order.trading_pair,
+                        order_type=order.order_type,
+                        trade_type=order.trade_type,
+                        base_amount=order_plan[0],
+                        quote_amount=completed_quote_amount,
+                        fee_amount=order_plan[2],
+                        fee_currency=fee_currency,
+                    ),
+                )
+            )
         return _FillPlan(
             fill_price=fill_price,
             fill_amount=fill_amount,
-            fee=fee,
-            fee_currency=fee_currency,
             now=now,
             balance_plan=balance_plan,
             order_plan=order_plan,
             order_book=order_book if (order_book and apply_to_book) else None,
             book_plan=book_plan,
             completed_quote_amount=completed_quote_amount,
+            trade_counter=trade_counter,
+            events=events,
         )
