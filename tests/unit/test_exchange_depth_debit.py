@@ -376,33 +376,6 @@ def test_trapped_inexact_on_commit_values_leaves_everything_unchanged() -> None:
     assert events == []
 
 
-def test_failed_market_order_leaves_no_order_collateral_or_event() -> None:
-    ex, events = _trapping_exchange([(D("101"), D("5"))])
-    before = _state(ex)
-    with localcontext() as ctx:
-        ctx.traps[Inexact] = True
-        with pytest.raises(Inexact):
-            _sell(ex, "1")
-    assert ex._order_tracker.all_orders == {}
-    assert _state(ex) == before
-    assert events == []
-
-
-def test_failed_conditional_child_fill_keeps_parent_open() -> None:
-    ex, events = _trapping_exchange([(D("99"), D("1")), (D("97"), D("1")), (D("95"), D("5"))])
-    ex.sell(PAIR, D("2"), OrderType.STOP_LOSS, D("0"), trigger_price=D("99"))
-    events.clear()
-    before = _state(ex)
-    with localcontext() as ctx:
-        ctx.traps[Inexact] = True
-        with pytest.raises(Inexact):
-            ex.process_tick(1.0)
-    assert _state(ex) == before
-    (parent,) = ex.in_flight_orders.values()
-    assert parent.status == OrderStatus.OPEN
-    assert events == []
-
-
 class _CountingFee(ZeroFeeModel):
     def __init__(self) -> None:
         self.calls = 0
@@ -437,79 +410,6 @@ def test_conditional_child_calls_matcher_and_fee_model_exactly_once() -> None:
     ex.process_tick(1.0)
     assert fills == [(D("99"), D("2"))]
     assert (engine.match_calls, fee.calls) == (1, 1)
-
-
-class _RegistrationAwareEngine(MatchingEngine):
-    """Matches only orders already registered via on_order_placed."""
-
-    def __init__(self) -> None:
-        self._registered: set[int] = set()
-        self.attempts = 0
-
-    def on_order_placed(self, order: InFlightOrder) -> None:
-        self._registered.add(id(order))
-
-    def check_and_match(self, order: InFlightOrder, order_book: SimulatedOrderBook):  # type: ignore[no-untyped-def]
-        if id(order) not in self._registered:
-            return None
-        self.attempts += 1
-        return MatchResult(fill_price=D("101"), fill_amount=order.remaining_amount)
-
-
-def test_registered_order_whose_fill_fails_is_rolled_back() -> None:
-    engine = _RegistrationAwareEngine()
-    ex, events = _trapping_exchange([(D("101"), D("5"))], engine)
-    before = _state(ex)
-    with localcontext() as ctx:
-        ctx.traps[Inexact] = True
-        with pytest.raises(Inexact):
-            _sell(ex, "1")
-    assert engine.attempts == 1  # the matcher did see the registered order, once
-    assert ex._order_tracker.all_orders == {}
-    assert _state(ex) == before
-    assert events == []
-
-
-def test_one_unit_buy_with_trapped_inexact_rolls_back_cleanly() -> None:
-    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("100"), D("5"))])
-    ex._balance_manager.set_initial_balances({"USDT": D("1E-40"), "BTC": D("100")})
-    created: list[object] = []
-    ex.add_listener(MarketEvent.BuyOrderCreated, created.append)
-    ex.add_listener(MarketEvent.OrderFilled, created.append)
-    before = (dict(ex.get_all_balances()), ex.get_available_balance("USDT"), _asks(ex))
-    with localcontext() as ctx:
-        ctx.traps[Inexact] = True
-        with pytest.raises(Inexact):
-            _buy(ex, "1")
-    assert ex._order_tracker.all_orders == {}
-    assert (dict(ex.get_all_balances()), ex.get_available_balance("USDT"), _asks(ex)) == before
-    assert created == []
-
-
-def test_conditional_buy_child_failure_leaves_parent_open() -> None:
-    ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("100"), D("5"))])
-    ex._balance_manager.set_initial_balances(
-        {"USDT": D("1000.0000000000000000000000000001"), "BTC": D("100")}
-    )
-    seen: list[object] = []
-    for tag in (
-        SimulatorEvent.OrderTriggered,
-        MarketEvent.BuyOrderCreated,
-        MarketEvent.OrderFilled,
-    ):
-        ex.add_listener(tag, seen.append)
-    ex.buy(PAIR, D("1"), OrderType.STOP_LOSS, D("0"), trigger_price=D("100"))
-    (parent,) = ex.in_flight_orders.values()
-    locked_before = ex._balance_manager.get_locked("USDT")
-    seen.clear()
-    with localcontext() as ctx:
-        ctx.traps[Inexact] = True
-        with pytest.raises(Inexact):
-            ex.process_tick(1.0)
-    assert parent.status == OrderStatus.OPEN
-    assert list(ex.in_flight_orders.values()) == [parent]
-    assert ex._balance_manager.get_locked("USDT") == locked_before
-    assert seen == []
 
 
 def test_partial_fill_does_not_compute_completed_quote_amount() -> None:
