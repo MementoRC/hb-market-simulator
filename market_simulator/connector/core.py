@@ -26,6 +26,7 @@ from data_type_primitives import (
 )
 
 from market_simulator.core.events import MarketEvent, SimulatorEvent
+from market_simulator.core.exact import exact_mul
 from market_simulator.core.types import OrderStatus, TradingRule
 from market_simulator.protocols.venue import OrderUpdateListener, TradeUpdateListener
 from market_simulator.simulator.exchange import (
@@ -392,7 +393,12 @@ class SimulatedConnectorCore:
                 fill_timestamp=fill_event.timestamp,
                 fill_price=fill_event.fill_price,
                 fill_base_amount=fill_event.fill_amount,
-                fill_quote_amount=fill_event.fill_amount * fill_event.fill_price,
+                # The exact settled quote (what balances moved by), not rounded VWAP x qty.
+                fill_quote_amount=(
+                    fill_event.fill_quote_amount
+                    if fill_event.fill_quote_amount is not None
+                    else exact_mul(fill_event.fill_amount, fill_event.fill_price)
+                ),
                 fee=fee,
             )
         )

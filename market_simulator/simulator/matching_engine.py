@@ -6,12 +6,51 @@ Pluggable strategies for determining when and at what price orders fill.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from decimal import Decimal
 from typing import override
 
+from market_simulator.core.exact import ArithOp, exact_eval
 from market_simulator.core.types import InFlightOrder, MatchResult, OrderType, TradeType
 from market_simulator.simulator.order_book import SimulatedOrderBook
+
+
+def _walk_levels(
+    levels: Iterable[tuple[Decimal, Decimal]],
+    remaining: Decimal,
+    price_ok: Callable[[Decimal], bool] | None = None,
+) -> tuple[Decimal, Decimal, list[tuple[Decimal, Decimal]], Decimal]:
+    """Walk depth levels, summing quantity and cost exactly.
+
+    Products and sums use operand-sized exact contexts (see ``core.exact``), so a
+    consumed level is never rounded away and float-derived depth never aborts the
+    walk. Callers round the final VWAP in their own context.
+    Returns ``(filled_amount, total_cost, consumed, remaining)``.
+    """
+    level_list = list(levels)
+
+    def walk(
+        add: ArithOp, sub: ArithOp, mul: ArithOp
+    ) -> tuple[Decimal, Decimal, list[tuple[Decimal, Decimal]], Decimal]:
+        left = remaining
+        filled_amount = Decimal("0")
+        total_cost = Decimal("0")
+        consumed: list[tuple[Decimal, Decimal]] = []
+        for price, qty in level_list:
+            if price_ok is not None and not price_ok(price):
+                break
+            fill = min(left, qty)
+            total_cost = add(total_cost, mul(fill, price))
+            filled_amount = add(filled_amount, fill)
+            left = sub(left, fill)
+            consumed.append((price, fill))
+            if left <= 0:
+                break
+        return filled_amount, total_cost, consumed, left
+
+    # Ordinary decimal depth is exact in the ambient context (fast path); anything
+    # that would round is recomputed with operand-sized exact operators.
+    return exact_eval(walk)
 
 
 class MatchingEngine(ABC):
@@ -294,16 +333,7 @@ class OrderBookDepthEngine(MatchingEngine):
             else order_book.get_depth(TradeType.BUY, levels=100)
         )
 
-        filled_amount = Decimal("0")
-        total_cost = Decimal("0")
-
-        for price, qty in levels:
-            fill = min(remaining, qty)
-            total_cost += fill * price
-            filled_amount += fill
-            remaining -= fill
-            if remaining <= 0:
-                break
+        filled_amount, total_cost, consumed, remaining = _walk_levels(levels, remaining)
 
         if filled_amount <= 0:
             return None
@@ -313,6 +343,7 @@ class OrderBookDepthEngine(MatchingEngine):
             fill_price=vwap,
             fill_amount=filled_amount,
             is_partial=remaining > 0,
+            consumed_levels=tuple(consumed),
         )
 
     def _match_limit_with_depth(
@@ -332,19 +363,9 @@ class OrderBookDepthEngine(MatchingEngine):
             levels = order_book.get_depth(TradeType.BUY, levels=100)
             price_ok = lambda p: p >= order.price  # noqa: E731
 
-        remaining = order.remaining_amount
-        filled_amount = Decimal("0")
-        total_cost = Decimal("0")
-
-        for price, qty in levels:
-            if not price_ok(price):
-                break
-            fill = min(remaining, qty)
-            total_cost += fill * price
-            filled_amount += fill
-            remaining -= fill
-            if remaining <= 0:
-                break
+        filled_amount, total_cost, consumed, remaining = _walk_levels(
+            levels, order.remaining_amount, price_ok
+        )
 
         if filled_amount <= 0:
             return None
@@ -354,6 +375,7 @@ class OrderBookDepthEngine(MatchingEngine):
             fill_price=vwap,
             fill_amount=filled_amount,
             is_partial=remaining > 0,
+            consumed_levels=tuple(consumed),
         )
 
     def _match_maker_passive(

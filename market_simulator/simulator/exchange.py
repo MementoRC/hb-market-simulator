@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any
 
 from market_simulator.core.events import MarketEvent, SimulatorEvent
+from market_simulator.core.exact import ArithOp, exact_eval, exact_mul, exact_sub
 from market_simulator.core.types import (
     InFlightOrder,
     OrderStatus,
@@ -26,7 +27,7 @@ from market_simulator.core.types import (
     TradingRule,
 )
 from market_simulator.hb_compat.event_bus_adapter import EventBusAdapter
-from market_simulator.simulator.balance_manager import BalanceManager
+from market_simulator.simulator.balance_manager import BalanceManager, TokenBalance
 from market_simulator.simulator.fee_model import FeeModel, FlatFeeModel
 from market_simulator.simulator.matching_engine import LimitOrderEngine, MatchingEngine
 from market_simulator.simulator.order_book import SimulatedOrderBook
@@ -37,6 +38,87 @@ from market_simulator.simulator.trigger_engine import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _trim_levels(
+    levels: tuple[tuple[Decimal, Decimal], ...],
+    fill_amount: Decimal,
+    fill_price: Decimal,
+) -> tuple[tuple[tuple[Decimal, Decimal], ...], Decimal, Decimal | None]:
+    """Trim a depth breakdown to the applied fill qty, in walk order (best price first).
+
+    Full levels are kept until the quantity is used up, then one partial level, then
+    nothing. If the breakdown exceeded ``fill_amount`` (the fill was capped), the price
+    becomes the VWAP of the trimmed levels; otherwise ``fill_price`` is returned as is.
+    Also returns the EXACT quote value of the kept levels (sum of price x qty), which is
+    what balances and cumulative quote settle on; ``None`` for an empty breakdown
+    (settled at ``fill_price`` x amount).
+    """
+    # Validate the matcher's report before trusting it: never drop or reinterpret a level.
+    if not fill_price.is_finite() or fill_price <= 0:
+        raise ValueError(f"fill price must be finite and positive, got {fill_price}")
+    for price, qty in levels:
+        if not (price.is_finite() and qty.is_finite()):
+            raise ValueError(f"non-finite level in breakdown: {price} x {qty}")
+        if price < 0 or qty < 0:
+            raise ValueError(f"negative level in breakdown: {price} x {qty}")
+
+    # All sums/products are exact (core.exact: fast path when the ambient context is
+    # already exact, operand-sized contexts otherwise); only a pathological span raises,
+    # before any mutation.
+    def arith(
+        add: ArithOp, sub: ArithOp, mul: ArithOp
+    ) -> tuple[Decimal, list[tuple[Decimal, Decimal]], Decimal, Decimal]:
+        total = Decimal("0")
+        for _price, qty in levels:
+            total = add(total, qty)
+        kept: list[tuple[Decimal, Decimal]] = []
+        left = fill_amount
+        cost = Decimal("0")
+        for price, qty in levels:
+            take = min(qty, left)
+            if take > 0:
+                kept.append((price, take))
+                left = sub(left, take)
+                cost = add(cost, mul(price, take))
+        return total, kept, left, cost
+
+    total, kept, remaining, quote = exact_eval(arith)
+    capped = total > fill_amount
+
+    # A non-empty breakdown must cover exactly the applied quantity.
+    if levels and remaining != 0:
+        raise ValueError(
+            f"breakdown covers {exact_sub(fill_amount, remaining)} of a {fill_amount} fill"
+        )
+
+    if not levels:
+        return (), fill_price, None
+    if not capped:
+        # Nothing was trimmed: keep the caller's (already computed) reported price.
+        return tuple(kept), fill_price, quote
+    # VWAP is a reported value: rounded in the caller's context.
+    fill_price = quote / fill_amount
+    if not fill_price.is_finite() or fill_price <= 0:
+        raise ValueError(f"trimmed fill price must be finite and positive, got {fill_price}")
+    return tuple(kept), fill_price, quote
+
+
+@dataclass
+class _FillPlan:
+    """Every precomputed value of a fill; committing it is assignment only."""
+
+    fill_price: Decimal
+    fill_amount: Decimal
+    now: float
+    balance_plan: dict[str, tuple[TokenBalance, Decimal, Decimal]]
+    order_plan: tuple[Decimal, Decimal, Decimal, OrderStatus, Decimal]
+    order_book: SimulatedOrderBook | None
+    book_plan: dict[Decimal, Decimal] | None
+    completed_quote_amount: Decimal | None
+    trade_counter: int
+    # Prebuilt (event tag, payload) pairs, dispatched in order after the commit.
+    events: list[tuple[Any, Any]]
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +148,9 @@ class OrderFilledEvent:
     fill_amount: Decimal
     trade_fee: TradeFee
     exchange_trade_id: str = ""
+    # Exact settled quote of this fill (what balances were debited/credited); None for
+    # producers that do not set it (consumers fall back to fill_amount * fill_price).
+    fill_quote_amount: Decimal | None = None
 
 
 @dataclass
@@ -333,12 +418,13 @@ class SimulatedExchange:
 
     def cancel(self, trading_pair: str, client_order_id: str) -> None:
         """Cancel an open order."""
-        order = self._order_tracker.cancel_order(client_order_id, timestamp=self._current_timestamp)
-        if order is None:
+        order = self._order_tracker.get_order(client_order_id)
+        if order is None or not order.is_open:
             logger.warning("Cannot cancel order %s: not found or already done", client_order_id)
             return
 
-        # Release locked collateral.
+        # Release locked collateral (computed first: cancel is all-or-nothing, so a
+        # failure leaves the order open, its lock unchanged and no event emitted).
         # For conditional BUY orders the collateral was locked at trigger_price,
         # so we must release the same amount.
         if order.trade_type == TradeType.BUY:
@@ -348,12 +434,14 @@ class SimulatedExchange:
                 if (order.order_type.is_conditional_type() and order.trigger_price is not None)
                 else order.price
             )
-            locked_amount = order.remaining_amount * collateral_price
+            locked_amount = exact_mul(order.remaining_amount, collateral_price)
         else:
             locked_currency = order.base_asset
             locked_amount = order.remaining_amount
 
-        self._balance_manager.apply_cancel(locked_currency, locked_amount)
+        release_plan = self._balance_manager.plan_release(locked_currency, locked_amount)
+        self._order_tracker.cancel_order(client_order_id, timestamp=self._current_timestamp)
+        self._balance_manager.commit_release(release_plan)
 
         # Clean up any trailing stop reference for cancelled conditional orders.
         if order.order_type.is_conditional_type() and isinstance(
@@ -439,7 +527,12 @@ class SimulatedExchange:
             if result is None:
                 continue
 
-            self._process_fill(order, result.fill_price, result.fill_amount)
+            self._process_fill(
+                order,
+                result.fill_price,
+                result.fill_amount,
+                consumed_levels=getattr(result, "consumed_levels", None),
+            )
 
     def process_trade(
         self,
@@ -476,6 +569,9 @@ class SimulatedExchange:
                 timestamp=timestamp,
                 apply_to_book=False,
                 is_maker=True,
+                # A tape matcher's level breakdown only sets the settlement quote; with
+                # apply_to_book=False the book is not debited (tape trades already were).
+                consumed_levels=getattr(result, "consumed_levels", None),
             )
 
     # -------------------------------------------------------------------
@@ -527,7 +623,7 @@ class SimulatedExchange:
                 if (order_type.is_conditional_type() and trigger_price is not None)
                 else price
             )
-            lock_amount = amount * collateral_price
+            lock_amount = exact_mul(amount, collateral_price)
         else:
             lock_currency = trading_pair.split("-")[0]
             lock_amount = amount
@@ -574,7 +670,12 @@ class SimulatedExchange:
             if order_book:
                 result = self._matching_engine.check_and_match(order, order_book)
                 if result:
-                    self._process_fill(order, result.fill_price, result.fill_amount)
+                    self._process_fill(
+                        order,
+                        result.fill_price,
+                        result.fill_amount,
+                        consumed_levels=getattr(result, "consumed_levels", None),
+                    )
 
         return order.client_order_id
 
@@ -612,8 +713,7 @@ class SimulatedExchange:
         # emits OrderCancelled.  However, we do NOT want an OrderCancelled event
         # here — instead we emit OrderTriggered.  So we cancel at the tracker
         # level directly and release collateral manually.
-        cancelled = self._order_tracker.cancel_order(original_order_id, timestamp=timestamp)
-        if cancelled is None:
+        if not order.is_open:
             # Already gone (race condition or double evaluation) — skip.
             logger.warning(
                 "Attempted to fire conditional order %s but it was no longer open",
@@ -621,7 +721,10 @@ class SimulatedExchange:
             )
             return
 
-        # Release locked collateral for the cancelled conditional order.
+        # Plan the collateral release first (everything that can raise happens before the
+        # parent is cancelled): on failure the parent stays open with its lock unchanged,
+        # no event is emitted and no child is placed. (A failure while placing the child,
+        # after the parent is cancelled, is tracked in #121.)
         if order.trade_type == TradeType.BUY:
             locked_currency = order.quote_asset
             collateral_price = (
@@ -629,12 +732,14 @@ class SimulatedExchange:
                 if (order.order_type.is_conditional_type() and order.trigger_price is not None)
                 else order.price
             )
-            locked_amount = order.remaining_amount * collateral_price
+            locked_amount = exact_mul(order.remaining_amount, collateral_price)
         else:
             locked_currency = order.base_asset
             locked_amount = order.remaining_amount
 
-        self._balance_manager.apply_cancel(locked_currency, locked_amount)
+        release_plan = self._balance_manager.plan_release(locked_currency, locked_amount)
+        self._order_tracker.cancel_order(original_order_id, timestamp=timestamp)
+        self._balance_manager.commit_release(release_plan)
 
         # Clean up trailing reference if the trigger engine supports it.
         if isinstance(self._trigger_engine, StandardTriggerEngine):
@@ -685,8 +790,13 @@ class SimulatedExchange:
         timestamp: float | None = None,
         apply_to_book: bool = True,
         is_maker: bool | None = None,
+        consumed_levels: tuple[tuple[Decimal, Decimal], ...] | None = None,
     ) -> None:
         """Process a fill: update balance, order state, emit events.
+
+        ``consumed_levels`` (per-level price/qty from a depth walk) debits each
+        level of the book separately; None falls back to a single debit at
+        ``fill_price``.
 
         ``timestamp`` overrides the exchange clock for stamping (tape fills);
         ``apply_to_book=False`` skips consuming book liquidity (the tape trade
@@ -694,10 +804,67 @@ class SimulatedExchange:
         ``is_maker`` (None = decide from order type) is forwarded to the fee
         model only when set, so custom FeeModels with the old signature work.
         """
+        plan = self._prepare_fill(
+            order,
+            fill_price,
+            fill_amount,
+            timestamp,
+            apply_to_book,
+            is_maker,
+            consumed_levels,
+        )
+        if plan is None:
+            return
+        self._commit_fill(order, plan)
+
+    def _commit_fill(self, order: InFlightOrder, plan: _FillPlan) -> None:
+        """Assign a prepared fill, then dispatch its prebuilt events.
+
+        Assignment only: everything fallible (fee lookup, trade id, event payloads)
+        was computed in :meth:`_prepare_fill`.
+        """
+        self._last_fill_epoch[order.client_order_id] = self._record_epoch
+        self._balance_manager.commit_fill(plan.balance_plan)
+        order.commit_fill(plan.order_plan)
+        order.last_update_timestamp = plan.now
+
+        # Apply trade to order book (consume liquidity) BEFORE emitting events, so a
+        # listener that submits an order synchronously sees only the residual book.
+        if plan.order_book is not None and plan.book_plan is not None:
+            plan.order_book.commit_debits(plan.book_plan, order.trade_type, plan.fill_price)
+
+        self._trade_counter = plan.trade_counter
+
+        for tag, payload in plan.events:
+            self._event_bus.trigger_event(tag, payload)
+
+    def _prepare_fill(
+        self,
+        order: InFlightOrder,
+        fill_price: Decimal,
+        fill_amount: Decimal,
+        timestamp: float | None,
+        apply_to_book: bool,
+        is_maker: bool | None,
+        consumed_levels: tuple[tuple[Decimal, Decimal], ...] | None,
+    ) -> _FillPlan | None:
+        """Compute every new value for a fill without mutating any state.
+
+        Anything that can raise (fee model, decimal arithmetic under a trapping
+        context, book-debit validation) runs here, so a failure leaves the order,
+        balances and book untouched and no event is emitted.
+        """
         fill_amount = min(fill_amount, order.remaining_amount)
         if fill_amount <= 0:
-            return
-        self._last_fill_epoch[order.client_order_id] = self._record_epoch
+            return None
+        fill_quote: Decimal | None = None
+        if consumed_levels is not None:
+            consumed_levels, fill_price, fill_quote = _trim_levels(
+                consumed_levels, fill_amount, fill_price
+            )
+        if fill_quote is None:
+            # No breakdown (or an empty one): settle at the reported price x amount.
+            fill_quote = exact_mul(fill_price, fill_amount)
         now = self._current_timestamp if timestamp is None else timestamp
         # Calculate fee
         fee_kwargs = {} if is_maker is None else {"is_maker": is_maker}
@@ -715,8 +882,23 @@ class SimulatedExchange:
         if fee.flat_fees:
             fee_currency = fee.flat_fees[0][0]
 
-        # Apply fill to balance
-        self._balance_manager.apply_fill(
+        # Compute every book debit up front (pure): anything that can raise must do so
+        # before any order/balance/book state is committed, so a failed fill is atomic.
+        order_book = self._order_books.get(order.trading_pair)
+        book_plan: dict[Decimal, Decimal] | None = None
+        if order_book and apply_to_book:
+            if consumed_levels is not None:
+                # An explicit breakdown (even an empty one) is authoritative: debit exactly
+                # those levels. An empty breakdown debits nothing, because falling back to a
+                # single debit at fill_price could hit a level the matcher never consumed.
+                # Last trade price is the reported (VWAP) fill price; levels stay untouched.
+                # Matcher-reported levels are authoritative: over-consumption or a missing
+                # level is an error (strict), unlike lenient replay/fallback debits.
+                book_plan = order_book.plan_debits(consumed_levels, order.trade_type, strict=True)
+            else:
+                book_plan = order_book.plan_debits(((fill_price, fill_amount),), order.trade_type)
+
+        balance_plan = self._balance_manager.plan_fill(
             base_currency=order.base_asset,
             quote_currency=order.quote_asset,
             amount=fill_amount,
@@ -724,55 +906,64 @@ class SimulatedExchange:
             fee_amount=fee_amount,
             fee_currency=fee_currency,
             is_buy=order.trade_type == TradeType.BUY,
+            quote_value=fill_quote,
         )
+        order_plan = order.plan_fill(fill_price, fill_amount, fee_amount, quote_value=fill_quote)
+        # OrderCompleted payload value, computed now (only if this fill completes the
+        # order) so no arithmetic runs after commit.
+        completed_quote_amount = order_plan[4] if order_plan[3] == OrderStatus.FILLED else None
 
-        # Update order state
-        order.update_with_fill(fill_price, fill_amount, fee_amount)
-        order.last_update_timestamp = now
-
-        # Generate trade ID
-        self._trade_counter += 1
-        trade_id = f"TRADE-{self._trade_counter:08d}"
-
-        # Emit OrderFilled
-        self._event_bus.trigger_event(
-            MarketEvent.OrderFilled,
-            OrderFilledEvent(
-                timestamp=now,
-                order_id=order.client_order_id,
-                trading_pair=order.trading_pair,
-                trade_type=order.trade_type,
-                order_type=order.order_type,
-                fill_price=fill_price,
-                fill_amount=fill_amount,
-                trade_fee=fee,
-                exchange_trade_id=trade_id,
-            ),
-        )
-
-        # If fully filled, emit OrderCompleted
-        if order.status == OrderStatus.FILLED:
-            event_tag = (
+        # Trade id and every event payload are built here too, so nothing fallible
+        # remains for the commit.
+        trade_counter = self._trade_counter + 1
+        events: list[tuple[Any, Any]] = [
+            (
+                MarketEvent.OrderFilled,
+                OrderFilledEvent(
+                    timestamp=now,
+                    order_id=order.client_order_id,
+                    trading_pair=order.trading_pair,
+                    trade_type=order.trade_type,
+                    order_type=order.order_type,
+                    fill_price=fill_price,
+                    fill_amount=fill_amount,
+                    trade_fee=fee,
+                    exchange_trade_id=f"TRADE-{trade_counter:08d}",
+                    fill_quote_amount=fill_quote,
+                ),
+            )
+        ]
+        if completed_quote_amount is not None:
+            completed_tag = (
                 MarketEvent.BuyOrderCompleted
                 if order.trade_type == TradeType.BUY
                 else MarketEvent.SellOrderCompleted
             )
-            self._event_bus.trigger_event(
-                event_tag,
-                OrderCompletedEvent(
-                    timestamp=now,
-                    order_id=order.client_order_id,
-                    trading_pair=order.trading_pair,
-                    order_type=order.order_type,
-                    trade_type=order.trade_type,
-                    base_amount=order.filled_amount,
-                    quote_amount=order.filled_amount * order.filled_price,
-                    fee_amount=order.fee_paid,
-                    fee_currency=fee_currency,
-                ),
+            events.append(
+                (
+                    completed_tag,
+                    OrderCompletedEvent(
+                        timestamp=now,
+                        order_id=order.client_order_id,
+                        trading_pair=order.trading_pair,
+                        order_type=order.order_type,
+                        trade_type=order.trade_type,
+                        base_amount=order_plan[0],
+                        quote_amount=completed_quote_amount,
+                        fee_amount=order_plan[2],
+                        fee_currency=fee_currency,
+                    ),
+                )
             )
-
-        # Apply trade to order book (consume liquidity)
-        order_book = self._order_books.get(order.trading_pair)
-        if order_book and apply_to_book:
-            order_book.apply_trade(fill_price, fill_amount, order.trade_type)
+        return _FillPlan(
+            fill_price=fill_price,
+            fill_amount=fill_amount,
+            now=now,
+            balance_plan=balance_plan,
+            order_plan=order_plan,
+            order_book=order_book if (order_book and apply_to_book) else None,
+            book_plan=book_plan,
+            completed_quote_amount=completed_quote_amount,
+            trade_counter=trade_counter,
+            events=events,
+        )
