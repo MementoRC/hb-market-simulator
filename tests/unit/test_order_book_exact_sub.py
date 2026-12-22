@@ -117,6 +117,20 @@ def test_plan_rejects_non_finite_and_leaves_book_and_cache_unchanged(bad: str) -
     assert book.get_depth(TradeType.SELL) == before
 
 
+def test_strict_dust_sized_over_debit_is_rejected_but_lenient_clamps() -> None:
+    # Debit 3E-1.5e18 against a level of 2E-1.5e18: the exact difference is below Etiny,
+    # which the dust clamp would turn into 0 and hide the over-debit.
+    book = SimulatedOrderBook("BTC-USDT")
+    book.apply_snapshot(bids=[], asks=[(Decimal("101"), Decimal("2E-1500000000000000000"))])
+    over = ((Decimal("101"), Decimal("3E-1500000000000000000")),)
+    with pytest.raises(ValueError, match="only"):
+        book.plan_debits(over, TradeType.BUY, strict=True)
+    assert book.plan_debits(over, TradeType.BUY) == {Decimal("101"): Decimal("0")}  # lenient
+    # A legitimate sub-Etiny residue (debit <= available) is still clamped in strict mode.
+    ok = ((Decimal("101"), Decimal("1E-1500000000000000000")),)
+    assert book.plan_debits(ok, TradeType.BUY, strict=True) == {Decimal("101"): Decimal("0")}
+
+
 def test_dust_level_is_removed_by_apply_trade() -> None:
     from market_simulator.core.types import TradeType
     from market_simulator.simulator.order_book import SimulatedOrderBook

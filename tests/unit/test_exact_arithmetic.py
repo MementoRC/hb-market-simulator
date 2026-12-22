@@ -173,6 +173,103 @@ def test_exact_eval_falls_back_when_rounding_would_occur() -> None:
     assert STATS["fallback"] == before + 1
 
 
+def test_sandbox_pnl_notional_equals_the_balance_delta() -> None:
+    config = SandboxConfig(
+        tick_interval=1.0,
+        exchanges=[
+            SimulatedExchangeConfig(
+                name="sim",
+                trading_pairs=[PAIR],
+                initial_balances={"USDT": D("100000"), "BTC": D("2")},
+            )
+        ],
+        matching_engine=OrderBookDepthEngine(),
+        fee_model=ZeroFeeModel(),
+    )
+    engine = SandboxEngine(config)
+    source = ReplayDataSource()
+    source.add_order_book_snapshots(
+        [
+            {
+                "timestamp": 1.0 + i,
+                "trading_pair": PAIR,
+                "bids": [(D("1"), D("10"))],
+                "asks": [(D("3"), D("2")), (D("4"), D("1"))],
+            }
+            for i in range(3)
+        ]
+    )
+    engine.add_replay_data("sim", source)
+    placed = [False]
+
+    def on_tick(timestamp: float, connectors: dict) -> None:  # type: ignore[type-arg]
+        if not placed[0]:
+            placed[0] = True
+            connectors["sim"].sim_exchange.buy(PAIR, D("3"), OrderType.MARKET, D("0"))
+
+    with localcontext() as ctx:
+        ctx.prec = 4  # VWAP 10/3 -> 3.333; 3 x 3.333 would be 9.999, not 10
+        result = engine.run(on_tick=on_tick)
+    delta = exact_sub(D("100000"), result.final_balances["sim"]["USDT"])
+    assert delta == D("10")
+    assert result.total_pnl == -delta
+
+
+def test_tape_matcher_breakdown_sets_the_settled_quote_without_debiting_the_book() -> None:
+    from market_simulator.core.types import MatchResult
+    from market_simulator.simulator.matching_engine import MatchingEngine
+
+    class _TapeEngine(MatchingEngine):
+        def check_and_match(self, order, order_book):  # type: ignore[no-untyped-def]
+            return None
+
+        def match_trade(self, trading_pair, price, amount, aggressor_side, orders):  # type: ignore[no-untyped-def]
+            return [
+                (
+                    order,
+                    MatchResult(
+                        D("10") / D("3"),  # reported VWAP (rounded)
+                        D("3"),
+                        consumed_levels=((D("3"), D("2")), (D("4"), D("1"))),
+                    ),
+                )
+                for order in orders
+            ]
+
+    ex = SimulatedExchange(
+        config=SimulatedExchangeConfig(
+            name="x",
+            trading_pairs=[PAIR],
+            initial_balances={"USDT": D("1000"), "BTC": D("2")},
+        ),
+        matching_engine=_TapeEngine(),
+        fee_model=ZeroFeeModel(),
+        trigger_engine=StandardTriggerEngine(),
+    )
+    book = ex.get_order_book(PAIR)
+    book.apply_snapshot(bids=[(D("1"), D("5"))], asks=[(D("3"), D("2")), (D("4"), D("1"))])
+    ex.ready = True
+    asks_before = book.get_depth(TradeType.SELL)
+    ex.buy(PAIR, D("3"), OrderType.LIMIT, D("5"))
+    usdt_before = ex.get_balance("USDT")
+    ex.process_trade(PAIR, D("3"), D("3"), TradeType.SELL)
+    assert usdt_before - ex.get_balance("USDT") == D("10")  # 2*3 + 1*4, not 3 x rounded VWAP
+    assert book.get_depth(TradeType.SELL) == asks_before  # tape path still does not debit
+
+
+def test_fast_path_enforces_the_digit_cap_like_the_sized_path() -> None:
+    big = D("1" + "0" * 1000)  # 1001 digits
+    with pytest.raises(ArithmeticError):
+        exact_add(big, D(1))  # sized path
+    with localcontext() as ctx:
+        ctx.prec = 1100  # fast path could hold the result: it must still raise
+        with pytest.raises(ArithmeticError):
+            exact_eval(lambda add, sub, mul: add(big, D(1)))
+        # Below the cap the same call is fine on the fast path.
+        below = D("1" + "0" * 900)
+        assert exact_eval(lambda add, sub, mul: add(below, D(1))) == D("1" + "0" * 899 + "1")
+
+
 def test_canonical_bridge_round_trips_exact_filled_quote() -> None:
     from market_simulator.hb_compat.canonical import (
         in_flight_order_from_canonical,

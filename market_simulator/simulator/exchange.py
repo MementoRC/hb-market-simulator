@@ -148,6 +148,9 @@ class OrderFilledEvent:
     fill_amount: Decimal
     trade_fee: TradeFee
     exchange_trade_id: str = ""
+    # Exact settled quote of this fill (what balances were debited/credited); None for
+    # producers that do not set it (consumers fall back to fill_amount * fill_price).
+    fill_quote_amount: Decimal | None = None
 
 
 @dataclass
@@ -566,6 +569,9 @@ class SimulatedExchange:
                 timestamp=timestamp,
                 apply_to_book=False,
                 is_maker=True,
+                # A tape matcher's level breakdown only sets the settlement quote; with
+                # apply_to_book=False the book is not debited (tape trades already were).
+                consumed_levels=getattr(result, "consumed_levels", None),
             )
 
     # -------------------------------------------------------------------
@@ -707,8 +713,7 @@ class SimulatedExchange:
         # emits OrderCancelled.  However, we do NOT want an OrderCancelled event
         # here — instead we emit OrderTriggered.  So we cancel at the tracker
         # level directly and release collateral manually.
-        cancelled = self._order_tracker.cancel_order(original_order_id, timestamp=timestamp)
-        if cancelled is None:
+        if not order.is_open:
             # Already gone (race condition or double evaluation) — skip.
             logger.warning(
                 "Attempted to fire conditional order %s but it was no longer open",
@@ -716,7 +721,10 @@ class SimulatedExchange:
             )
             return
 
-        # Release locked collateral for the cancelled conditional order.
+        # Plan the collateral release first (everything that can raise happens before the
+        # parent is cancelled): on failure the parent stays open with its lock unchanged,
+        # no event is emitted and no child is placed. (A failure while placing the child,
+        # after the parent is cancelled, is tracked in #121.)
         if order.trade_type == TradeType.BUY:
             locked_currency = order.quote_asset
             collateral_price = (
@@ -729,7 +737,9 @@ class SimulatedExchange:
             locked_currency = order.base_asset
             locked_amount = order.remaining_amount
 
-        self._balance_manager.apply_cancel(locked_currency, locked_amount)
+        release_plan = self._balance_manager.plan_release(locked_currency, locked_amount)
+        self._order_tracker.cancel_order(original_order_id, timestamp=timestamp)
+        self._balance_manager.commit_release(release_plan)
 
         # Clean up trailing reference if the trigger engine supports it.
         if isinstance(self._trigger_engine, StandardTriggerEngine):
@@ -919,6 +929,7 @@ class SimulatedExchange:
                     fill_amount=fill_amount,
                     trade_fee=fee,
                     exchange_trade_id=f"TRADE-{trade_counter:08d}",
+                    fill_quote_amount=fill_quote,
                 ),
             )
         ]

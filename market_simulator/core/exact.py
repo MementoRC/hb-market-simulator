@@ -97,6 +97,16 @@ _ROUNDING_SIGNALS = (Inexact, Rounded, Overflow, Underflow, Subnormal, Clamped)
 type ArithOp = Callable[[Decimal, Decimal], Decimal]
 
 
+def _capped(op: ArithOp) -> ArithOp:
+    def run(a: Decimal, b: Decimal) -> Decimal:
+        result = op(a, b)
+        if result.is_finite() and len(result.as_tuple().digits) > MAX_EXACT_DIGITS:
+            raise ArithmeticError(f"result needs more than {MAX_EXACT_DIGITS} digits")
+        return result
+
+    return run
+
+
 def exact_eval[T](fn: Callable[[ArithOp, ArithOp, ArithOp], T]) -> T:
     """Evaluate ``fn(add, sub, mul)`` exactly, with a fast path for ordinary values.
 
@@ -109,7 +119,12 @@ def exact_eval[T](fn: Callable[[ArithOp, ArithOp, ArithOp], T]) -> T:
         ctx.clear_flags()
         for signal in _ROUNDING_SIGNALS:
             ctx.traps[signal] = False
-        result = fn(operator.add, operator.sub, operator.mul)
+        if ctx.prec > MAX_EXACT_DIGITS:
+            # A fast-path result can have up to ``prec`` digits: enforce the same sanity
+            # cap as the sized path (below the cap, ``prec`` already bounds the digits).
+            result = fn(_capped(operator.add), _capped(operator.sub), _capped(operator.mul))
+        else:
+            result = fn(operator.add, operator.sub, operator.mul)
         clean = not any(ctx.flags[signal] for signal in _ROUNDING_SIGNALS)
     if clean:
         STATS["fast"] += 1

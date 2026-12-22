@@ -708,6 +708,28 @@ def test_cancel_failure_leaves_order_open_and_emits_nothing() -> None:
     assert cancelled == []
 
 
+def test_conditional_release_planning_failure_keeps_parent_open_and_places_no_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ex, events = _trapping_exchange([(D("99"), D("1")), (D("97"), D("1")), (D("95"), D("5"))])
+    ex.sell(PAIR, D("2"), OrderType.STOP_LOSS, D("0"), trigger_price=D("99"))
+    events.clear()
+    before = _state(ex)
+    (parent,) = ex.in_flight_orders.values()
+    orders_before = dict(ex._order_tracker.all_orders)
+
+    def boom(currency: str, amount: Decimal) -> object:
+        raise ArithmeticError("release boom")
+
+    monkeypatch.setattr(ex._balance_manager, "plan_release", boom)
+    with pytest.raises(ArithmeticError, match="release boom"):
+        ex.process_tick(1.0)
+    assert parent.status == OrderStatus.OPEN
+    assert _state(ex) == before
+    assert ex._order_tracker.all_orders == orders_before  # no child was placed
+    assert events == []
+
+
 def test_cancel_still_releases_collateral_and_emits() -> None:
     ex, _ = _exchange(OrderBookDepthEngine(), [(D("99"), D("5"))], [(D("101"), D("5"))])
     cancelled: list[object] = []

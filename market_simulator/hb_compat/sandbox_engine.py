@@ -440,7 +440,8 @@ class SandboxEngine:
                 if order.status == OrderStatus.FILLED:
                     total_filled += 1
                     # Quote-currency flow: SELL = +revenue, BUY = -cost
-                    notional = float(order.filled_price * order.filled_amount)
+                    # Exact settled quote (what balances moved by), not rounded VWAP x qty.
+                    notional = float(order.filled_quote)
                     fee = float(order.fee_paid)
                     if order.trade_type == TradeType.SELL:
                         quote_flow = notional - fee

@@ -279,6 +279,27 @@ class TestUpdates:
         assert orders[0].client_order_id == "fill-1"
         assert orders[0].exchange_order_id == exchange_id
 
+    async def test_trade_update_quote_amount_is_the_exact_settled_quote(self):
+        from decimal import localcontext
+
+        from market_simulator.simulator.matching_engine import OrderBookDepthEngine
+
+        core = _make_core(matching_engine=OrderBookDepthEngine())
+        core.sim_exchange.get_order_book("BTC-USDT").apply_snapshot(
+            bids=[(Decimal("1"), Decimal("10"))],
+            asks=[(Decimal("3"), Decimal("2")), (Decimal("4"), Decimal("1"))],
+        )
+        _, trades = _collect(core)
+        usdt_before = core.sim_exchange.get_balance("USDT")
+        with localcontext() as ctx:
+            ctx.prec = 4  # VWAP 10/3 rounds to 3.333; 3 x 3.333 = 9.999
+            await core.place_order(
+                "q-1", "BTC-USDT", Decimal("3"), TradeType.BUY, OrderType.MARKET, Decimal("0")
+            )
+        (trade,) = trades
+        assert usdt_before - core.sim_exchange.get_balance("USDT") == Decimal("10")
+        assert trade.fill_quote_amount == Decimal("10")
+
     async def test_limit_fill_on_tick_delivers_updates_and_syncs_balances(self):
         core = _make_core()
         orders, trades = _collect(core)

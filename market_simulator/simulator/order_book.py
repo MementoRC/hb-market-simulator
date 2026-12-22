@@ -216,13 +216,15 @@ class SimulatedOrderBook:
                 if strict:
                     raise ValueError(f"matcher consumed a missing/empty level at {level_price}")
                 continue
-            remaining = _exact_sub(current, level_qty)
-            if not remaining.is_finite():
-                raise ValueError(f"non-finite remaining at level {level_price}: {remaining}")
-            if strict and remaining < 0:
+            if strict and level_qty > current:
+                # Compared exactly BEFORE subtracting, so the Etiny dust clamp can never
+                # hide an over-debit.
                 raise ValueError(
                     f"matcher consumed {level_qty} at {level_price} but only {current} is available"
                 )
+            remaining = _exact_sub(current, level_qty)
+            if not remaining.is_finite():
+                raise ValueError(f"non-finite remaining at level {level_price}: {remaining}")
             plan[level_price] = remaining
         return plan
 
