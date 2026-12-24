@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.4](https://github.com/MementoRC/hb-market-simulator/compare/v0.3.3...v0.3.4) (2026-12-24)
+
+
+### Features
+
+* **replay:** tape adapter, order-book diff loading, event-driven ns clock ([#92](https://github.com/MementoRC/hb-market-simulator/issues/92)) ([440e211](https://github.com/MementoRC/hb-market-simulator/commit/440e2110079e7eb70ed1ba0f57875d31a70b2883))
+
+
+### Bug Fixes
+
+* **ci:** bootstrap the release tag on first promotion ([#107](https://github.com/MementoRC/hb-market-simulator/issues/107)) ([1daf680](https://github.com/MementoRC/hb-market-simulator/commit/1daf680a0d63568730352fb739e2dcfe7b2d0df2))
+* **ci:** harden promotion tagging and move Branch Policy to its own workflow ([#103](https://github.com/MementoRC/hb-market-simulator/issues/103)) ([9844fc8](https://github.com/MementoRC/hb-market-simulator/commit/9844fc8b3eabebf7b5c91f58712cd2108d93fbab))
+
 ## [0.3.3](https://github.com/MementoRC/hb-market-simulator/compare/v0.3.2...v0.3.3) (2026-12-04)
 
 
